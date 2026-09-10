@@ -4,6 +4,7 @@
 #include <Arduino.h>
 #include <Preferences.h>
 #include <WiFi.h>
+#include "CoordinatorRegistrar.h"
 #include "PriorityWebServer.h"
 
 struct DashboardData {
@@ -203,6 +204,7 @@ public:
 
 private:
   PriorityWebServer _server;
+  CoordinatorRegistrar _coordinatorRegistrar;
   DashboardData _data;
   bool _initialized;
   Preferences _preferences;
@@ -272,6 +274,7 @@ private:
   void handleJs();
   void handleData();
   void handlePing();
+  void handleCorsPreflight();
   void handleMode();
   void handleTurnMode();
   void handleSpeed();
@@ -312,7 +315,9 @@ private:
   void prepareControlResponse();
   void sendError(int status, const char* contentType, const char* body);
   int calculateSignalQuality(int rssi) const;
-  void addCoordinatorCors();
+  void addCoordinatorCors(const String& origin = "");
+  void addReadCorsIfAllowed();
+  bool coordinatorOriginAllowed(const String& origin) const;
   bool controlOriginAllowed();
   void sendOk();
   void sendJson();

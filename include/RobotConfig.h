@@ -90,6 +90,12 @@ namespace RobotConfig {
   // WiFiClient::setTimeout uses seconds in this Arduino-ESP32 release.
   static constexpr unsigned long HTTP_CLIENT_TIMEOUT_SECONDS = 1;
   static constexpr unsigned long HTTP_REQUEST_PARSE_TIMEOUT_MS = 250;
+  static constexpr unsigned long COORDINATOR_REGISTRATION_INTERVAL_MS = 8000;
+  static constexpr unsigned long COORDINATOR_MDNS_TIMEOUT_MS = 250;
+  static constexpr unsigned long COORDINATOR_CONNECT_TIMEOUT_MS = 200;
+  static constexpr unsigned long COORDINATOR_RESPONSE_TIMEOUT_MS = 350;
+  static constexpr unsigned long COORDINATOR_TASK_POLL_MS = 100;
+  static constexpr uint32_t COORDINATOR_TASK_STACK_BYTES = 4096;
   static constexpr unsigned long AUTO_OBSTACLE_REVERSE_MS = 220;
   static constexpr unsigned long AUTO_REVERSE_PREPARE_MS = 50;
   static constexpr unsigned long AUTO_REVERSE_SETTLE_MS = 150;

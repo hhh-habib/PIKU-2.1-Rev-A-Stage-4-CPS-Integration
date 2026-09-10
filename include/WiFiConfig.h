@@ -11,6 +11,12 @@
 #define PIKU_HOME_WIFI_PASSWORD nullptr
 #endif
 
+// Optional private IPv4 fallback for networks where .local discovery is not
+// available. Leave empty to use legacy addressing or bounded best-effort mDNS.
+#ifndef PIKU_COORDINATOR_IPV4
+#define PIKU_COORDINATOR_IPV4 ""
+#endif
+
 namespace WiFiConfig {
   static constexpr const char* HOSTNAME = "piku21";
   static constexpr const char* MDNS_HOSTNAME = "piku21.local";
@@ -21,6 +27,11 @@ namespace WiFiConfig {
   static constexpr uint8_t COORDINATOR_GATEWAY[4] = {192, 168, 10, 1};
   static constexpr uint8_t COORDINATOR_SUBNET[4] = {255, 255, 255, 0};
   static constexpr const char* COORDINATOR_ORIGIN = "http://192.168.10.1";
+  static constexpr const char* COORDINATOR_IPV4 = PIKU_COORDINATOR_IPV4;
+  static constexpr const char* COORDINATOR_MDNS_HOST = "node-v1";
+  static constexpr const char* COORDINATOR_MDNS_ORIGIN = "http://node-v1.local";
+  static constexpr const char* COORDINATOR_REGISTRATION_PATH = "/api/peers/register";
+  static constexpr uint16_t COORDINATOR_HTTP_PORT = 80;
   static constexpr unsigned long STA_CONNECT_TIMEOUT_MS = 15000;
   static constexpr unsigned long STA_STABILITY_CONFIRM_MS = 3000;
   // Retained for source compatibility only. Boot association is authorized

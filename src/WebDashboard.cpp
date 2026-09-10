@@ -33,6 +33,7 @@ namespace {
 
 WebDashboard::WebDashboard()
   : _server(80),
+    _coordinatorRegistrar(),
     _initialized(false),
     _preferences(),
     _staState(StaState::NotConfigured),
@@ -89,6 +90,11 @@ void WebDashboard::begin(const char* ssid, const char* password) {
     _lastStaAttemptMs = millis();
   }
 
+  _server.on("/data", HTTP_OPTIONS, [this]() { handleCorsPreflight(); });
+  _server.on("/ping", HTTP_OPTIONS, [this]() { handleCorsPreflight(); });
+  _server.on("/mode", HTTP_OPTIONS, [this]() { handleCorsPreflight(); });
+  _server.on("/speed", HTTP_OPTIONS, [this]() { handleCorsPreflight(); });
+  _server.on("/cmd", HTTP_OPTIONS, [this]() { handleCorsPreflight(); });
   _server.on("/", [this]() { handleRoot(); });
   _server.on("/dashboard.css", [this]() { handleCss(); });
   _server.on("/dashboard.js", [this]() { handleJs(); });
@@ -119,6 +125,7 @@ void WebDashboard::begin(const char* ssid, const char* password) {
   const char* collectedHeaders[] = {"Origin"};
   _server.collectHeaders(collectedHeaders, 1);
   _server.begin();
+  _coordinatorRegistrar.begin();
   _initialized = true;
 
   Serial.println("[WebDashboard] Access Point started");
@@ -139,6 +146,10 @@ void WebDashboard::loop() {
 
 void WebDashboard::updateBackground() {
   updateWiFi();
+  _coordinatorRegistrar.updateNetworkState(
+      _staConfigured && WiFi.status() == WL_CONNECTED,
+      _staSsid == WiFiConfig::COORDINATOR_SSID,
+      _mdnsStarted);
 }
 
 void WebDashboard::setControlCallbacks(CommandAcceptedCallback commandCallback,
@@ -288,7 +299,7 @@ void WebDashboard::handleJs() {
 }
 
 void WebDashboard::handleData() {
-  addCoordinatorCors();
+  addReadCorsIfAllowed();
   _server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
   _server.sendHeader("Pragma", "no-cache");
   _server.sendHeader("Expires", "0");
@@ -297,7 +308,7 @@ void WebDashboard::handleData() {
 }
 
 void WebDashboard::handlePing() {
-  addCoordinatorCors();
+  addReadCorsIfAllowed();
   _server.sendHeader("Cache-Control", "no-store");
   const String telemetryAge = _data.uptimeMs == 0
       ? "null"
@@ -306,6 +317,14 @@ void WebDashboard::handlePing() {
                       "\",\"node_ms\":" + millis() +
                       ",\"telemetry_age_ms\":" + telemetryAge + "}";
   _server.send(200, "application/json", body);
+}
+
+void WebDashboard::handleCorsPreflight() {
+  if (!controlOriginAllowed()) return;
+  _server.sendHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+  _server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+  _server.sendHeader("Access-Control-Max-Age", "600");
+  _server.send(204, "text/plain", "");
 }
 
 void WebDashboard::handleMode() {
@@ -1073,9 +1092,31 @@ int WebDashboard::calculateSignalQuality(int rssi) const {
   return 2 * (rssi + 100);
 }
 
-void WebDashboard::addCoordinatorCors() {
-  _server.sendHeader("Access-Control-Allow-Origin", WiFiConfig::COORDINATOR_ORIGIN);
+void WebDashboard::addCoordinatorCors(const String& origin) {
+  _server.sendHeader("Access-Control-Allow-Origin",
+                     origin.length() > 0 ? origin : WiFiConfig::COORDINATOR_ORIGIN);
   _server.sendHeader("Vary", "Origin");
+}
+
+void WebDashboard::addReadCorsIfAllowed() {
+  if (!_server.hasHeader("Origin") || _server.header("Origin").length() == 0) {
+    addCoordinatorCors();
+    return;
+  }
+
+  const String origin = _server.header("Origin");
+  if (coordinatorOriginAllowed(origin)) addCoordinatorCors(origin);
+}
+
+bool WebDashboard::coordinatorOriginAllowed(const String& origin) const {
+  if (origin == WiFiConfig::COORDINATOR_ORIGIN ||
+      origin == WiFiConfig::COORDINATOR_MDNS_ORIGIN) {
+    return true;
+  }
+
+  const IPAddress coordinatorIp = _coordinatorRegistrar.activeCoordinatorIp();
+  return static_cast<uint32_t>(coordinatorIp) != 0 &&
+         origin == String("http://") + coordinatorIp.toString();
 }
 
 bool WebDashboard::controlOriginAllowed() {
@@ -1087,12 +1128,13 @@ bool WebDashboard::controlOriginAllowed() {
   if (origin.length() == 0) {
     return true;
   }
-  if (origin == WiFiConfig::COORDINATOR_ORIGIN) {
-    addCoordinatorCors();
+  if (coordinatorOriginAllowed(origin)) {
+    addCoordinatorCors(origin);
     return true;
   }
   if (origin == "http://192.168.4.1" || origin == "http://192.168.10.22" ||
       origin == "http://piku21.local" || origin == "http://piku.local") {
+    addCoordinatorCors(origin);
     return true;
   }
 

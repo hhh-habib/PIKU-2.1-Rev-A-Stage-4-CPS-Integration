@@ -19,9 +19,21 @@ communication contracts needed for cyber-physical-system integration:
 - arbitrary router or phone-hotspot STA operation
 - bounded, low-duty nRF24 as a secondary experimental M2M path
 
-This is the final physically validated Stage 4 baseline. Full operation with
-the final hardened CPS Node V1 coordinator and the complete three-node system
-remains a later integration-validation task.
+This update records the research lead's physical PASS for PIKU 2.1 with the
+final hardened CPS Node V1 coordinator on a shared phone hotspot. Complete
+three-node operation with PIKU 2.0.1 remains a later integration task.
+
+## Operating modes
+
+1. **Standalone mobile robot:** PIKU boots and operates through its own SoftAP,
+   optional STA address, and embedded dashboard. MANUAL, AUTO, sensing, STOP,
+   and local safety remain independent of Node V1.
+2. **Integrated CPS mobile agent:** while sharing Wi-Fi with CPS Node V1, PIKU
+   registers its current endpoint, appears in `/cps`, publishes telemetry, and
+   accepts direct browser-to-robot control from the coordinator dashboard.
+
+CPS integration is additive. Node V1 is not required for PIKU 2.1 to boot or
+operate.
 
 ## Research context and roadmap
 
@@ -47,7 +59,7 @@ Primary — 2.4 GHz Wi-Fi/HTTP:
 - normal telemetry
 - MANUAL control
 - CPS communication
-- future centralized coordinator integration
+- centralized Node V1 coordinator integration
 
 Recovery — SoftAP:
 
@@ -142,10 +154,14 @@ before a fresh scan and automatic AUTO resumption.
 
 CPS is the robot's communication/integration role, not a third drive mode.
 The local drive modes remain MANUAL and AUTO. Stage 4 exposes stable HTTP and
-telemetry contracts so CPS Node V1 can later coordinate this mobile agent with
-PIKU 2.0.1. Final hardened coordinator behavior, dynamic peer registration,
-CORS additions, and complete three-node operation remain pending integration
-validation.
+telemetry contracts so CPS Node V1 can coordinate this mobile agent with PIKU
+2.0.1. The compatibility patch adds dynamic peer registration and bounded
+coordinator-origin CORS. Complete three-node operation remains pending physical
+integration validation.
+
+The related [CPS Node V1 Stage 4 Coordinator Integration](https://github.com/hhh-habib/CPS-Node-V1-Stage-4-Coordinator-Integration)
+repository contains the fixed sensing node, coordinator, and `/cps` host. This
+repository contains the autonomous PIKU 2.1 Stage 4 mobile CPS agent.
 
 ## Wi-Fi architecture and last-known-good policy
 
@@ -168,6 +184,14 @@ not observed under the final AP-only policy.
 When STA is connected, the service advertises piku21.local where client mDNS is
 available. Direct IP access remains authoritative.
 
+PIKU also registers `PIKU_2_1_REV_A` with Node V1 every eight seconds while STA
+is connected. `IUB-IRCPS` uses the legacy coordinator at `192.168.10.1`.
+Arbitrary routers/hotspots use bounded best-effort `node-v1.local` discovery,
+with optional build-time `PIKU_COORDINATOR_IPV4` as the direct-IP fallback when
+mDNS is unavailable. Registration runs in a low-priority core-0 task with
+bounded discovery, connect, and response waits; failure does not alter Wi-Fi or
+standalone operation.
+
 ## Dashboard and APIs
 
 The embedded dashboard presents sensor, safety, navigation, Wi-Fi, radio, and
@@ -181,6 +205,11 @@ Core compatibility routes:
 - GET /mode?set=MANUAL or AUTO
 - GET /cmd?move=FORWARD, BACKWARD, LEFT, RIGHT, or STOP with seq
 - GET /speed?set=0..100
+
+`/data`, `/ping`, `/mode`, `/speed`, and `/cmd` accept bounded CORS from the
+legacy Node V1 origin, `node-v1.local`, or the exact Node V1 IP confirmed by a
+successful registration. OPTIONS preflight is supported for those routes.
+Control routes never emit an unrestricted wildcard origin.
 
 Legacy aliases and additive diagnostic fields remain available.
 
@@ -207,16 +236,22 @@ repeated/stress operation:
 - sensor and environmental-safety behavior
 
 No numerical latency, RF range, battery-life, or turn-accuracy measurement was
-produced. Full final Node V1/nRF/three-node CPS validation remains pending.
-See [the final physical-validation record](docs/STAGE4_FINAL_PHYSICAL_VALIDATION.md).
+produced. The research lead subsequently reported a physical PASS on the
+`realme2pro` shared hotspot for Node V1 registration, `/cps` peer visibility,
+telemetry, MANUAL/AUTO control, STOP, direct STA control, continued SoftAP
+control, and standalone independence. See the
+[Node V1 compatibility physical-validation record](docs/NODE_V1_COMPATIBILITY_PHYSICAL_VALIDATION.md)
+and [the earlier Stage 4 physical-validation record](docs/STAGE4_FINAL_PHYSICAL_VALIDATION.md).
+PIKU 2.0.1 and complete three-node integration remain pending.
 
 ## Limitations
 
 This is a supervised research prototype, not production or certified safety
 equipment. It has no SLAM, absolute localization, compass heading, or odometry.
-nRF compatibility is build/static verified in this final firmware but still
-requires validation against the final coordinator. Quantitative performance
-claims require instrumented testing.
+Node V1 registration and dynamic CORS have a reported physical PASS on the
+shared hotspot. nRF compatibility remains build/static verified and requires
+separate final coordinator validation. Quantitative performance claims require
+instrumented testing.
 
 ## Build and validation
 
