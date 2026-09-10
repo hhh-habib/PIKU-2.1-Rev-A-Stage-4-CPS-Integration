@@ -29,9 +29,6 @@ namespace {
     return escaped;
   }
 
-  bool hasText(const char* value) {
-    return value != nullptr && value[0] != '\0';
-  }
 }
 
 WebDashboard::WebDashboard()
@@ -46,6 +43,11 @@ WebDashboard::WebDashboard()
     _mdnsStarted(false),
     _staSsid(""),
     _staPassword(""),
+    _lkgSsid(""),
+    _lkgPassword(""),
+    _hasValidatedLkg(false),
+    _candidatePending(false),
+    _candidateConnectedSinceMs(0),
     _lastStaAttemptMs(0),
     _alarmEnabled(true),
     _alarmMuted(false),
@@ -53,17 +55,26 @@ WebDashboard::WebDashboard()
     _modeCommandCounter(0),
     _lastCommandReceivedMs(0),
     _lastCommandSequence(0),
+    _pendingCommandSequence(0),
+    _lastCommandAcceptedMs(0),
+    _lastCommandAppliedMs(0),
+    _httpErrorCount(0),
+    _wifiReconnectCount(0),
+    _controlActivity(false),
+    _commandAcceptedCallback(nullptr),
+    _modeAcceptedCallback(nullptr),
     _lastWiFiUpdateMs(0),
     _lastWiFiTelemetryMs(0),
-    _pendingCommand(""),
     _pendingCommandSource(DriveCommandSource::None),
     _pendingSpeedPercent(-1),
     _pendingManualSensorHeadCommand(ManualSensorHeadCommand::None) {}
 
-void WebDashboard::begin(const char* ssid, const char* password, const char* staSsid, const char* staPassword) {
-  loadSavedStaCredentials(staSsid, staPassword);
+void WebDashboard::begin(const char* ssid, const char* password) {
+  loadSavedStaCredentials();
 
-  WiFi.mode(_staConfigured ? WIFI_AP_STA : WIFI_AP);
+  WiFi.setHostname(WiFiConfig::HOSTNAME);
+  WiFi.setAutoReconnect(false);
+  WiFi.mode(_hasValidatedLkg ? WIFI_AP_STA : WIFI_AP);
   // Motors dominate the robot power budget; disabling modem sleep favors
   // predictable dashboard command latency over small ESP32 energy savings.
   WiFi.setSleep(false);
@@ -71,7 +82,7 @@ void WebDashboard::begin(const char* ssid, const char* password, const char* sta
   delay(100);
   refreshWiFiTelemetry(true);
 
-  if (_staConfigured) {
+  if (_hasValidatedLkg) {
     _staState = StaState::Connecting;
     beginStaAssociation();
     _staConnectStarted = true;
@@ -94,6 +105,7 @@ void WebDashboard::begin(const char* ssid, const char* password, const char* sta
   _server.on("/wifi/scan", [this]() { handleWifiScan(); });
   _server.on("/wifi/connect", HTTP_POST, [this]() { handleWifiConnect(); });
   _server.on("/wifi/forget", HTTP_POST, [this]() { handleWifiForget(); });
+  _server.on("/wifi/reconnect", HTTP_POST, [this]() { handleWifiReconnect(); });
   _server.on("/mode/auto", [this]() { handleModeAuto(); });
   _server.on("/mode/manual", [this]() { handleModeManual(); });
   _server.on("/control/forward", [this]() { handleControlForward(); });
@@ -101,6 +113,9 @@ void WebDashboard::begin(const char* ssid, const char* password, const char* sta
   _server.on("/control/left", [this]() { handleControlLeft(); });
   _server.on("/control/right", [this]() { handleControlRight(); });
   _server.on("/control/stop", [this]() { handleControlStop(); });
+  _server.onNotFound([this]() {
+    sendError(404, "application/json", R"json({"ok":false,"error":"not_found"})json");
+  });
   const char* collectedHeaders[] = {"Origin"};
   _server.collectHeaders(collectedHeaders, 1);
   _server.begin();
@@ -120,7 +135,39 @@ void WebDashboard::loop() {
   if (_initialized) {
     _server.handleClient();
   }
+}
+
+void WebDashboard::updateBackground() {
   updateWiFi();
+}
+
+void WebDashboard::setControlCallbacks(CommandAcceptedCallback commandCallback,
+                                       ModeAcceptedCallback modeCallback) {
+  _commandAcceptedCallback = commandCallback;
+  _modeAcceptedCallback = modeCallback;
+}
+
+bool WebDashboard::consumeControlActivity() {
+  const bool active = _controlActivity;
+  _controlActivity = false;
+  return active;
+}
+
+void WebDashboard::markCommandApplied(const String& command,
+                                      unsigned long sequence,
+                                      const String& stopReason) {
+  _lastAppliedCommand = command;
+  _lastCommandAppliedMs = millis();
+  if (sequence > _lastCommandSequence) {
+    _lastCommandSequence = sequence;
+  }
+  if (command == "STOP" && stopReason.length() > 0) {
+    _lastStopReason = stopReason;
+  }
+}
+
+void WebDashboard::markStopApplied(const String& stopReason) {
+  markCommandApplied("STOP", _lastCommandSequence, stopReason);
 }
 
 void WebDashboard::setData(const DashboardData& data) {
@@ -148,12 +195,24 @@ void WebDashboard::setPendingCommand(const String& command) {
 }
 
 void WebDashboard::queueRadioCommand(const String& command) {
+  if (command != "STOP" && _data.controlMode != "MANUAL") return;
   _pendingCommand = command;
   _pendingCommandSource = DriveCommandSource::Radio;
+  _pendingCommandSequence = 0;
+  _lastCommandReceivedMs = millis();
+  _lastCommandAcceptedMs = _lastCommandReceivedMs;
+  _lastAcceptedCommand = command;
+  _controlActivity = true;
+  if (_commandAcceptedCallback != nullptr) {
+    _commandAcceptedCallback(command, 0, _lastCommandAcceptedMs);
+  }
 }
 
 void WebDashboard::queueRadioSpeedPercent(int speedPercent) {
   _pendingSpeedPercent = constrain(speedPercent, 0, 100);
+  _lastCommandAcceptedMs = millis();
+  _lastAcceptedCommand = "SPEED";
+  _controlActivity = true;
 }
 
 const String& WebDashboard::getControlMode() const {
@@ -208,6 +267,10 @@ unsigned long WebDashboard::lastCommandReceivedMs() const {
   return _lastCommandReceivedMs;
 }
 
+unsigned long WebDashboard::pendingCommandSequence() const {
+  return _pendingCommandSequence;
+}
+
 IPAddress WebDashboard::localIP() const {
   return WiFi.softAPIP();
 }
@@ -247,15 +310,16 @@ void WebDashboard::handlePing() {
 
 void WebDashboard::handleMode() {
   if (!controlOriginAllowed()) return;
+  prepareControlResponse();
   if (!_server.hasArg("set")) {
-    _server.send(400, "text/plain", "ERR");
+    sendError(400, "text/plain", "ERR");
     return;
   }
 
   String mode = _server.arg("set");
   mode.toUpperCase();
   if (mode != "AUTO" && mode != "MANUAL") {
-    _server.send(400, "text/plain", "ERR");
+    sendError(400, "text/plain", "ERR");
     return;
   }
 
@@ -265,15 +329,16 @@ void WebDashboard::handleMode() {
 
 void WebDashboard::handleTurnMode() {
   if (!controlOriginAllowed()) return;
+  prepareControlResponse();
   if (!_server.hasArg("set")) {
-    _server.send(400, "text/plain", "ERR");
+    sendError(400, "text/plain", "ERR");
     return;
   }
 
   String mode = _server.arg("set");
   mode.toUpperCase();
   if (mode != "PIVOT" && mode != "SPIN") {
-    _server.send(400, "text/plain", "ERR");
+    sendError(400, "text/plain", "ERR");
     return;
   }
 
@@ -283,35 +348,38 @@ void WebDashboard::handleTurnMode() {
 
 void WebDashboard::handleSpeed() {
   if (!controlOriginAllowed()) return;
+  prepareControlResponse();
   if (!_server.hasArg("set")) {
-    _server.send(400, "text/plain", "ERR");
+    sendError(400, "text/plain", "ERR");
     return;
   }
 
   const String value = _server.arg("set");
   if (value.length() == 0 || value.length() > 3) {
-    _server.send(400, "text/plain", "ERR");
+    sendError(400, "text/plain", "ERR");
     return;
   }
   for (unsigned int i = 0; i < value.length(); i++) {
     if (!isDigit(value.charAt(i))) {
-      _server.send(400, "text/plain", "ERR");
+      sendError(400, "text/plain", "ERR");
       return;
     }
   }
 
   const int speedPercent = value.toInt();
   if (speedPercent < 0 || speedPercent > 100) {
-    _server.send(400, "text/plain", "ERR");
+    sendError(400, "text/plain", "ERR");
     return;
   }
   _pendingSpeedPercent = speedPercent;
+  _controlActivity = true;
   sendOk();
 }
 void WebDashboard::handleCommand() {
   if (!controlOriginAllowed()) return;
+  prepareControlResponse();
   if (!_server.hasArg("move")) {
-    _server.send(400, "text/plain", "ERR");
+    sendError(400, "text/plain", "ERR");
     return;
   }
 
@@ -319,7 +387,7 @@ void WebDashboard::handleCommand() {
   command.toUpperCase();
   if (command != "FORWARD" && command != "BACKWARD" && command != "LEFT" &&
       command != "RIGHT" && command != "STOP") {
-    _server.send(400, "text/plain", "ERR");
+    sendError(400, "text/plain", "ERR");
     return;
   }
 
@@ -328,30 +396,33 @@ void WebDashboard::handleCommand() {
   if (sequenced) {
     String sequenceText = _server.arg("seq");
     if (sequenceText.length() == 0) {
-      _server.send(400, "text/plain", "ERR");
+      sendError(400, "text/plain", "ERR");
       return;
     }
     for (unsigned int i = 0; i < sequenceText.length(); i++) {
       if (!isDigit(sequenceText.charAt(i))) {
-        _server.send(400, "text/plain", "ERR");
+        sendError(400, "text/plain", "ERR");
         return;
       }
     }
     sequence = strtoul(sequenceText.c_str(), nullptr, 10);
     if (sequence == 0) {
-      _server.send(400, "text/plain", "ERR");
+      sendError(400, "text/plain", "ERR");
       return;
     }
   }
 
-  applyCommand(command, sequence, sequenced);
-  sendOk();
+  if (applyCommand(command, sequence, sequenced)) {
+    sendOk();
+  } else {
+    sendError(409, "text/plain", "STALE_OR_MODE_REJECTED");
+  }
 }
 
 void WebDashboard::handleSensorHead() {
   if (!controlOriginAllowed()) return;
   if (!_server.hasArg("set")) {
-    _server.send(400, "text/plain", "Missing set value. Use LEFT, FRONT, or RIGHT.");
+    sendError(400, "text/plain", "Missing set value. Use LEFT, FRONT, or RIGHT.");
     return;
   }
 
@@ -364,12 +435,12 @@ void WebDashboard::handleSensorHead() {
   } else if (orientation == "RIGHT") {
     command = ManualSensorHeadCommand::Right;
   } else {
-    _server.send(400, "text/plain", "Invalid set value. Use LEFT, FRONT, or RIGHT.");
+    sendError(400, "text/plain", "Invalid set value. Use LEFT, FRONT, or RIGHT.");
     return;
   }
 
   if (_data.controlMode != "MANUAL") {
-    _server.send(409, "text/plain", "Manual mode required.");
+    sendError(409, "text/plain", "Manual mode required.");
     return;
   }
 
@@ -399,12 +470,22 @@ void WebDashboard::handleAlarmTest() {
 }
 
 void WebDashboard::handleWifiScan() {
+  if (!controlOriginAllowed()) return;
+  if (!wifiProvisioningAllowed()) {
+    sendError(409, "application/json", R"json({"ok":false,"error":"robot_must_be_stopped_in_manual"})json");
+    return;
+  }
   sendWifiScanJson();
 }
 
 void WebDashboard::handleWifiConnect() {
   if (!controlOriginAllowed()) return;
+  if (!wifiProvisioningAllowed()) {
+    sendError(409, "application/json", R"json({"ok":false,"error":"robot_must_be_stopped_in_manual"})json");
+    return;
+  }
   if (!_server.hasArg("ssid")) {
+    ++_httpErrorCount;
     _server.send(400, "application/json", "{\"ok\":false,\"error\":\"missing_ssid\"}");
     return;
   }
@@ -413,7 +494,13 @@ void WebDashboard::handleWifiConnect() {
   String password = _server.hasArg("password") ? _server.arg("password") : "";
   ssid.trim();
   if (ssid.length() == 0) {
+    ++_httpErrorCount;
     _server.send(400, "application/json", "{\"ok\":false,\"error\":\"empty_ssid\"}");
+    return;
+  }
+
+  if (ssid.length() > 32 || password.length() > 64) {
+    sendError(400, "application/json", R"json({"ok":false,"error":"invalid_credential_length"})json");
     return;
   }
 
@@ -423,8 +510,35 @@ void WebDashboard::handleWifiConnect() {
 
 void WebDashboard::handleWifiForget() {
   if (!controlOriginAllowed()) return;
+  if (!wifiProvisioningAllowed()) {
+    sendError(409, "application/json", R"json({"ok":false,"error":"robot_must_be_stopped_in_manual"})json");
+    return;
+  }
   clearStaCredentials();
   _server.send(200, "application/json", "{\"ok\":true}");
+}
+
+void WebDashboard::handleWifiReconnect() {
+  if (!controlOriginAllowed()) return;
+  if (!wifiProvisioningAllowed()) {
+    sendError(409, "application/json", R"json({"ok":false,"error":"robot_must_be_stopped_in_manual"})json");
+    return;
+  }
+  if (!_staConfigured) {
+    sendError(409, "application/json", R"json({"ok":false,"error":"wifi_not_configured"})json");
+    return;
+  }
+  WiFi.disconnect(false, false);
+  _candidateConnectedSinceMs = 0;
+  if (WiFi.getMode() != WIFI_AP_STA) {
+    WiFi.mode(WIFI_AP_STA);
+  }
+  _staState = StaState::Connecting;
+  beginStaAssociation();
+  _staConnectStarted = true;
+  _lastStaAttemptMs = millis();
+  ++_wifiReconnectCount;
+  _server.send(202, "application/json", R"json({"ok":true,"state":"CONNECTING"})json");
 }
 
 void WebDashboard::handleModeAuto() {
@@ -441,30 +555,31 @@ void WebDashboard::handleModeManual() {
 
 void WebDashboard::handleControlForward() {
   if (!controlOriginAllowed()) return;
-  applyCommand("FORWARD");
-  sendOk();
+  prepareControlResponse();
+  if (applyCommand("FORWARD")) sendOk(); else sendError(409, "text/plain", "MODE_REJECTED");
 }
 
 void WebDashboard::handleControlBackward() {
   if (!controlOriginAllowed()) return;
-  applyCommand("BACKWARD");
-  sendOk();
+  prepareControlResponse();
+  if (applyCommand("BACKWARD")) sendOk(); else sendError(409, "text/plain", "MODE_REJECTED");
 }
 
 void WebDashboard::handleControlLeft() {
   if (!controlOriginAllowed()) return;
-  applyCommand("LEFT");
-  sendOk();
+  prepareControlResponse();
+  if (applyCommand("LEFT")) sendOk(); else sendError(409, "text/plain", "MODE_REJECTED");
 }
 
 void WebDashboard::handleControlRight() {
   if (!controlOriginAllowed()) return;
-  applyCommand("RIGHT");
-  sendOk();
+  prepareControlResponse();
+  if (applyCommand("RIGHT")) sendOk(); else sendError(409, "text/plain", "MODE_REJECTED");
 }
 
 void WebDashboard::handleControlStop() {
   if (!controlOriginAllowed()) return;
+  prepareControlResponse();
   applyCommand("STOP");
   sendOk();
 }
@@ -475,13 +590,18 @@ void WebDashboard::applyMode(const String& mode) {
   _pendingCommandSource = DriveCommandSource::None;
   _pendingManualSensorHeadCommand = ManualSensorHeadCommand::None;
   _modeCommandCounter++;
+  _controlActivity = true;
+  if (_modeAcceptedCallback != nullptr) {
+    _modeAcceptedCallback(mode);
+  }
 }
 
 void WebDashboard::applyTurnMode(const String& mode) {
   _data.turnMode = mode;
+  _controlActivity = true;
 }
 
-void WebDashboard::applyCommand(const String& command, unsigned long sequence, bool sequenced) {
+bool WebDashboard::applyCommand(const String& command, unsigned long sequence, bool sequenced) {
   // STOP is an all-mode operator intervention. Directional commands remain
   // Manual-only and continue through the existing command handler.
   if (command == "STOP" || _data.controlMode == "MANUAL") {
@@ -492,7 +612,7 @@ void WebDashboard::applyCommand(const String& command, unsigned long sequence, b
         // STOP is fail-safe and remains accepted even from a newly opened
         // dashboard that has not synchronized the current sequence yet.
         if (command != "STOP") {
-          return;
+          return false;
         }
       } else {
         _lastCommandSequence = sequence;
@@ -505,8 +625,17 @@ void WebDashboard::applyCommand(const String& command, unsigned long sequence, b
     }
     _pendingCommand = command;
     _pendingCommandSource = DriveCommandSource::Dashboard;
+    _pendingCommandSequence = _lastCommandSequence;
     _lastCommandReceivedMs = millis();
+    _lastCommandAcceptedMs = _lastCommandReceivedMs;
+    _lastAcceptedCommand = command;
+    _controlActivity = true;
+    if (_commandAcceptedCallback != nullptr) {
+      _commandAcceptedCallback(command, _pendingCommandSequence, _lastCommandAcceptedMs);
+    }
+    return true;
   }
+  return false;
 }
 
 void WebDashboard::configureSta(const String& ssid, const String& password, bool persist) {
@@ -525,12 +654,10 @@ void WebDashboard::configureSta(const String& ssid, const String& password, bool
   _staPassword = nextPassword;
   _staConfigured = _staSsid.length() > 0;
 
-  if (persist) {
-    _preferences.begin("piku-wifi", false);
-    _preferences.putString("ssid", _staSsid);
-    _preferences.putString("password", _staPassword);
-    _preferences.end();
-  }
+  // Keep the candidate only in RAM. The previous validated LKG remains
+  // available for rollback until this association is stable and committed.
+  _candidatePending = persist;
+  _candidateConnectedSinceMs = 0;
 
   if (WiFi.getMode() != WIFI_AP_STA) {
     WiFi.mode(WIFI_AP_STA);
@@ -551,42 +678,95 @@ void WebDashboard::configureSta(const String& ssid, const String& password, bool
   refreshWiFiTelemetry(true);
 }
 
-void WebDashboard::loadSavedStaCredentials(const char* fallbackSsid, const char* fallbackPassword) {
+void WebDashboard::loadSavedStaCredentials() {
   _preferences.begin("piku-wifi", true);
   String savedSsid = _preferences.getString("ssid", "");
   String savedPassword = _preferences.getString("password", "");
+  bool savedValidated = _preferences.getBool("validated", false);
   _preferences.end();
 
-  if (hasText(fallbackSsid)) {
-    _staSsid = fallbackSsid;
-    _staPassword = hasText(fallbackPassword) ? fallbackPassword : "";
-  } else if (savedSsid.length() > 0) {
-    _staSsid = savedSsid;
-    _staPassword = savedPassword;
-  } else {
-    _staSsid = "";
-    _staPassword = "";
-  }
-  _staConfigured = _staSsid.length() > 0;
+  _candidatePending = false;
+  _candidateConnectedSinceMs = 0;
+  _hasValidatedLkg = savedValidated && savedSsid.length() > 0;
+  _lkgSsid = _hasValidatedLkg ? savedSsid : "";
+  _lkgPassword = _hasValidatedLkg ? savedPassword : "";
+  _staSsid = _lkgSsid;
+  _staPassword = _lkgPassword;
+  _staConfigured = _hasValidatedLkg;
   _data.staConfigured = _staConfigured;
   _data.staSsid = _staConfigured ? _staSsid : "";
+}
+
+void WebDashboard::persistCandidateAsLkg() {
+  _preferences.begin("piku-wifi", false);
+  _preferences.putString("ssid", _staSsid);
+  _preferences.putString("password", _staPassword);
+  _preferences.putBool("validated", true);
+  _preferences.end();
+
+  _lkgSsid = _staSsid;
+  _lkgPassword = _staPassword;
+  _hasValidatedLkg = true;
+  _candidatePending = false;
+  _candidateConnectedSinceMs = 0;
+}
+
+void WebDashboard::handleCandidateFailure(unsigned long now) {
+  _candidatePending = false;
+  _candidateConnectedSinceMs = 0;
+  _staConnectStarted = false;
+  updateMdns(false);
+  WiFi.disconnect(false, true);
+
+  if (_hasValidatedLkg) {
+    _staSsid = _lkgSsid;
+    _staPassword = _lkgPassword;
+    _staConfigured = true;
+    if (WiFi.getMode() != WIFI_AP_STA) {
+      WiFi.mode(WIFI_AP_STA);
+    }
+    _staState = StaState::Connecting;
+    beginStaAssociation();
+    _staConnectStarted = true;
+    _lastStaAttemptMs = now;
+    ++_wifiReconnectCount;
+    return;
+  }
+
+  enterSoftApOnly();
+}
+
+void WebDashboard::enterSoftApOnly() {
+  _staSsid = "";
+  _staPassword = "";
+  _staConfigured = false;
+  _staConnectStarted = false;
+  _candidatePending = false;
+  _candidateConnectedSinceMs = 0;
+  _lastStaAttemptMs = 0;
+  _staState = StaState::NotConfigured;
+  updateMdns(false);
+  WiFi.disconnect(false, true);
+  if (WiFi.getMode() != WIFI_AP) {
+    WiFi.mode(WIFI_AP);
+  }
 }
 
 void WebDashboard::clearStaCredentials() {
   _preferences.begin("piku-wifi", false);
   _preferences.remove("ssid");
   _preferences.remove("password");
+  _preferences.remove("validated");
   _preferences.end();
 
-  _staSsid = "";
-  _staPassword = "";
-  _staConfigured = false;
-  _staConnectStarted = false;
-  _staState = StaState::NotConfigured;
-  _lastStaAttemptMs = 0;
-  updateMdns(false);
-  WiFi.disconnect(false, true);
-  WiFi.mode(WIFI_AP);
+  if (_scanStarted) {
+    WiFi.scanDelete();
+    _scanStarted = false;
+  }
+  _lkgSsid = "";
+  _lkgPassword = "";
+  _hasValidatedLkg = false;
+  enterSoftApOnly();
   refreshWiFiTelemetry(true);
 }
 
@@ -599,7 +779,20 @@ void WebDashboard::updateWiFi() {
   _lastWiFiUpdateMs = now;
 
   if (!_staConfigured) {
-    _staState = StaState::NotConfigured;
+    if (_scanStarted) {
+      _staState = StaState::Scanning;
+    } else {
+      _staState = StaState::NotConfigured;
+      if (WiFi.getMode() != WIFI_AP) {
+        WiFi.mode(WIFI_AP);
+      }
+    }
+    refreshWiFiTelemetry(true);
+    return;
+  }
+
+  if (_scanStarted) {
+    _staState = StaState::Scanning;
     refreshWiFiTelemetry(true);
     return;
   }
@@ -607,12 +800,39 @@ void WebDashboard::updateWiFi() {
   setStaStateFromWiFiStatus();
   if (WiFi.status() == WL_CONNECTED) {
     _staConnectStarted = false;
+    if (_candidatePending) {
+      if (_candidateConnectedSinceMs == 0) {
+        _candidateConnectedSinceMs = now;
+      } else if (now - _candidateConnectedSinceMs >= WiFiConfig::STA_STABILITY_CONFIRM_MS) {
+        persistCandidateAsLkg();
+      }
+    }
     updateMdns(true);
     refreshWiFiTelemetry(true);
     return;
   }
 
+  bool candidateConnectedBriefly = _candidateConnectedSinceMs != 0;
+  _candidateConnectedSinceMs = 0;
+  if (_candidatePending) {
+    bool candidateFailed = _staState == StaState::AuthFailed ||
+                           _staState == StaState::NoAp ||
+                           candidateConnectedBriefly ||
+                           now - _lastStaAttemptMs >= WiFiConfig::STA_CONNECT_TIMEOUT_MS;
+    if (candidateFailed) {
+      handleCandidateFailure(now);
+    }
+    refreshWiFiTelemetry(true);
+    return;
+  }
+
   updateMdns(false);
+
+  if (!_hasValidatedLkg) {
+    enterSoftApOnly();
+    refreshWiFiTelemetry(true);
+    return;
+  }
 
   if (_lastStaAttemptMs == 0 || now - _lastStaAttemptMs >= RobotConfig::WIFI_STA_RETRY_MS) {
     if (WiFi.getMode() != WIFI_AP_STA) {
@@ -622,6 +842,7 @@ void WebDashboard::updateWiFi() {
     beginStaAssociation();
     _staConnectStarted = true;
     _lastStaAttemptMs = now;
+    ++_wifiReconnectCount;
   }
   refreshWiFiTelemetry(true);
 }
@@ -636,7 +857,9 @@ void WebDashboard::refreshWiFiTelemetry(bool force) {
 
   _lastWiFiTelemetryMs = now;
   _wifiTelemetry.softApIp = WiFi.softAPIP().toString();
-  _wifiTelemetry.localHostname = "piku.local";
+  _wifiTelemetry.softApChannel = WiFi.channel();
+  _wifiTelemetry.softApClients = WiFi.softAPgetStationNum();
+  _wifiTelemetry.localHostname = WiFiConfig::MDNS_HOSTNAME;
   _wifiTelemetry.mdnsActive = _mdnsStarted && WiFi.status() == WL_CONNECTED;
   _wifiTelemetry.staConfigured = _staConfigured;
   _wifiTelemetry.staSsid = _staConfigured ? _staSsid : "";
@@ -666,6 +889,8 @@ void WebDashboard::applyCachedWiFiTelemetry() {
   _data.staIp = _wifiTelemetry.staIp;
   _data.staRssi = _wifiTelemetry.staRssi;
   _data.staSignalQuality = _wifiTelemetry.staSignalQuality;
+  _data.softApChannel = _wifiTelemetry.softApChannel;
+  _data.softApClients = _wifiTelemetry.softApClients;
 }
 
 void WebDashboard::beginStaAssociation() {
@@ -715,10 +940,10 @@ void WebDashboard::updateMdns(bool staConnected) {
     _mdnsStarted = false;
   }
 
-  if (MDNS.begin("piku")) {
+  if (MDNS.begin(WiFiConfig::HOSTNAME)) {
     MDNS.addService("http", "tcp", 80);
     _mdnsStarted = true;
-    Serial.println("[WebDashboard] mDNS started: http://piku.local");
+    Serial.println("[WebDashboard] mDNS started: http://piku21.local");
   } else {
     _mdnsStarted = false;
     Serial.println("[WebDashboard] mDNS start failed.");
@@ -727,12 +952,12 @@ void WebDashboard::updateMdns(bool staConnected) {
 }
 
 void WebDashboard::setStaStateFromWiFiStatus() {
-  if (!_staConfigured) {
-    _staState = StaState::NotConfigured;
+  if (_scanStarted) {
+    _staState = StaState::Scanning;
     return;
   }
-  if (_scanStarted && WiFi.scanComplete() == WIFI_SCAN_RUNNING) {
-    _staState = StaState::Scanning;
+  if (!_staConfigured) {
+    _staState = StaState::NotConfigured;
     return;
   }
 
@@ -786,6 +1011,9 @@ void WebDashboard::sendWifiScanJson() {
 
   int scanStatus = WiFi.scanComplete();
   if (scanStatus == WIFI_SCAN_FAILED) {
+    if (WiFi.getMode() != WIFI_AP_STA) {
+      WiFi.mode(WIFI_AP_STA);
+    }
     _staState = StaState::Scanning;
     WiFi.scanNetworks(true, true);
     _scanStarted = true;
@@ -798,6 +1026,9 @@ void WebDashboard::sendWifiScanJson() {
   }
 
   if (!_scanStarted && scanStatus < 0) {
+    if (WiFi.getMode() != WIFI_AP_STA) {
+      WiFi.mode(WIFI_AP_STA);
+    }
     _staState = StaState::Scanning;
     WiFi.scanNetworks(true, true);
     _scanStarted = true;
@@ -823,8 +1054,13 @@ void WebDashboard::sendWifiScanJson() {
   json += "]}";
   WiFi.scanDelete();
   _scanStarted = false;
+  if (!_staConfigured && WiFi.getMode() != WIFI_AP) {
+    WiFi.mode(WIFI_AP);
+  }
   setStaStateFromWiFiStatus();
-  _server.send(200, "application/json", json);
+  _server.send(200,
+               "application/json",
+               json);
 }
 
 int WebDashboard::calculateSignalQuality(int rssi) const {
@@ -856,12 +1092,30 @@ bool WebDashboard::controlOriginAllowed() {
     return true;
   }
   if (origin == "http://192.168.4.1" || origin == "http://192.168.10.22" ||
-      origin == "http://piku.local") {
+      origin == "http://piku21.local" || origin == "http://piku.local") {
     return true;
   }
 
+  ++_httpErrorCount;
   _server.send(403, "application/json", "{\"ok\":false,\"error\":\"origin_not_allowed\"}");
   return false;
+}
+
+bool WebDashboard::wifiProvisioningAllowed() {
+  return _data.controlMode == "MANUAL" &&
+         _data.motorState == "STOP" &&
+         (_pendingCommand.length() == 0 || _pendingCommand == "STOP");
+}
+
+void WebDashboard::prepareControlResponse() {
+  WiFiClient client = _server.client();
+  client.setNoDelay(true);
+  client.setTimeout(RobotConfig::HTTP_CLIENT_TIMEOUT_SECONDS);
+}
+
+void WebDashboard::sendError(int status, const char* contentType, const char* body) {
+  ++_httpErrorCount;
+  _server.send(status, contentType, body);
 }
 
 void WebDashboard::sendOk() {
@@ -870,7 +1124,7 @@ void WebDashboard::sendOk() {
 
 void WebDashboard::sendJson() {
   String json;
-  json.reserve(3000);
+  json.reserve(6144);
   json = String("{\"node_id\":\"") + RobotConfig::NODE_ID + "\"" +
          ",\"telemetry_age_ms\":" + String(millis() - _data.uptimeMs) +
          ",\"product\":\"" + _data.product + "\"" +
@@ -883,7 +1137,10 @@ void WebDashboard::sendJson() {
          ",\"distance\":" + jsonFloat(_data.frontDistance, 1) +
          ",\"distanceValid\":" + jsonBool(_data.distanceValid) +
          ",\"ultrasonicState\":\"" + _data.ultrasonicState + "\"" +
+         ",\"distanceSampleAgeMs\":" + String(_data.distanceSampleAgeMs) +
          ",\"distanceSampleSequence\":" + String(_data.distanceSampleSequence) +
+         ",\"ultrasonicInvalidCount\":" + String(_data.ultrasonicInvalidCount) +
+         ",\"ultrasonicFaultCount\":" + String(_data.ultrasonicFaultCount) +
          ",\"servoAngle\":" + String(_data.servoAngle) +
          ",\"scanOrientation\":\"" + _data.scanOrientation + "\"" +
          ",\"manualInspectionObstacle\":" + jsonBool(_data.manualInspectionObstacle) +
@@ -893,12 +1150,24 @@ void WebDashboard::sendJson() {
          ",\"humidity\":" + jsonFloat(_data.humidity, 1) +
          ",\"humidity_valid\":" + jsonBool(_data.humidityValid) +
          ",\"environment_sample_age_ms\":" + String(_data.environmentSampleAgeMs) +
+         ",\"dht_error_count\":" + String(_data.dhtErrorCount) +
          ",\"gasValue\":" + String(_data.gasValue) +
          ",\"gasFilteredValue\":" + String(_data.gasFilteredValue) +
          ",\"mq2Warmup\":" + jsonBool(_data.mq2Warmup) +
+         ",\"mq2_sample_age_ms\":" + String(_data.mq2SampleAgeMs) +
+         ",\"mq2_warmup_age_ms\":" + String(_data.mq2WarmupAgeMs) +
          ",\"gasStatus\":\"" + _data.gasStatus + "\"" +
          ",\"flameDetected\":" + jsonBool(_data.flameDetected) +
-         ",\"flame_raw\":" + String(_data.flameRaw) +
+         ",\"flame_state\":\"" + _data.flameState + "\"" +
+         ",\"flame_input\":\"DIGITAL_DO\"" +
+         ",\"flame_digital_level\":" + String(_data.flameDigitalLevel) +
+         ",\"flame_raw\":" + String(_data.flameDigitalLevel) +
+         ",\"flame_active_level\":\"HIGH\"" +
+         ",\"flame_raw_active\":" + jsonBool(_data.flameRawActive) +
+         ",\"flame_sample_valid\":" + jsonBool(_data.flameSampleValid) +
+         ",\"flame_detect_persist_ms\":" + String(RobotConfig::FLAME_DETECT_PERSIST_MS) +
+         ",\"flame_clear_persist_ms\":" + String(RobotConfig::FLAME_CLEAR_PERSIST_MS) +
+         ",\"flame_sample_age_ms\":" + String(_data.flameSampleAgeMs) +
          ",\"left_ir_raw\":" + String(_data.leftIrRaw) +
          ",\"right_ir_raw\":" + String(_data.rightIrRaw) +
          ",\"left_obstacle\":" + jsonBool(_data.leftObstacle) +
@@ -915,6 +1184,23 @@ void WebDashboard::sendJson() {
          ",\"speed_percent\":" + String(_data.speedPercent) +
          ",\"obstacleDecision\":\"" + _data.obstacleDecision + "\"" +
          ",\"navigationDecision\":\"" + _data.navigationDecision + "\"" +
+         ",\"autoNavigation\":{" +
+           "\"state\":\"" + _data.autoNavigationState + "\"" +
+           ",\"ir_zone\":\"" + _data.autoIrZoneState + "\"" +
+           ",\"avoidance_source\":\"" + _data.autoAvoidanceSource + "\"" +
+           ",\"preferred_path\":\"" + _data.autoPreferredPath + "\"" +
+           ",\"recovery_attempts\":" + String(_data.autoObstacleRecoveryAttempts) +
+           ",\"blocked_retry_count\":" + String(_data.autoBlockedRetryCount) +
+           ",\"turn_target_deg\":" + jsonFloat(_data.autoTurnTargetDeg, 1) +
+           ",\"relative_turn_deg\":" + jsonFloat(_data.autoRelativeTurnDeg, 1) +
+           ",\"selected_path\":\"" + _data.autoSelectedPath + "\"" +
+           ",\"turn_completion\":\"" + _data.autoTurnCompletionReason + "\"" +
+           ",\"scan\":{" +
+             "\"left\":{\"state\":\"" + _data.autoScanLeftState + "\",\"distance_cm\":" + jsonFloat(_data.autoScanLeftDistanceCm, 1) + ",\"trusted\":" + jsonBool(_data.autoScanLeftTrusted) + "}" +
+             ",\"front\":{\"state\":\"" + _data.autoScanFrontState + "\",\"distance_cm\":" + jsonFloat(_data.autoScanFrontDistanceCm, 1) + ",\"trusted\":" + jsonBool(_data.autoScanFrontTrusted) + "}" +
+             ",\"right\":{\"state\":\"" + _data.autoScanRightState + "\",\"distance_cm\":" + jsonFloat(_data.autoScanRightDistanceCm, 1) + ",\"trusted\":" + jsonBool(_data.autoScanRightTrusted) + "}}" +
+           ",\"hazard\":{\"state\":\"" + _data.autoHazardRecoveryState + "\",\"clear_elapsed_ms\":" + String(_data.autoHazardClearElapsedMs) + ",\"clear_remaining_ms\":" + String(_data.autoHazardClearRemainingMs) + "}" +
+           ",\"stuck\":{\"state\":\"" + _data.autoStuckState + "\",\"attempts\":" + String(_data.autoStuckRecoveryAttempts) + ",\"last_reason\":\"" + _data.autoStuckLastReason + "\"}}" +
          ",\"commandSequence\":" + String(_lastCommandSequence) +
          ",\"softApIp\":\"" + _data.softApIp + "\"" +
          ",\"localHostname\":\"" + _data.localHostname + "\"" +
@@ -929,6 +1215,9 @@ void WebDashboard::sendJson() {
          ",\"imu\":{" +
            "\"initialized\":" + jsonBool(_data.imuInitialized) +
            ",\"healthy\":" + jsonBool(_data.imuHealthy) +
+           ",\"health_state\":\"" + _data.imuHealthState + "\"" +
+           ",\"error_count\":" + String(_data.imuErrorCount) +
+           ",\"consecutive_failures\":" + String(_data.imuConsecutiveFailures) +
            ",\"accel_x\":" + jsonFloat(_data.accelX, 3) +
            ",\"accel_y\":" + jsonFloat(_data.accelY, 3) +
            ",\"accel_z\":" + jsonFloat(_data.accelZ, 3) +
@@ -956,15 +1245,46 @@ void WebDashboard::sendJson() {
            ",\"invalid_packets\":" + String(_data.radioInvalidPackets) +
            ",\"command_packets\":" + String(_data.radioCommandPackets) +
            ",\"duplicate_commands\":" + String(_data.radioDuplicateCommands) +
+           ",\"status\":\"" + _data.radioStatus + "\"" +
            ",\"last_command\":\"" + _data.radioLastCommand + "\"" +
-           ",\"last_command_sequence\":" + (_data.radioHasCommand ? String(_data.radioLastCommandSequence) : "null") +
+           ",\"last_command_sequence\":" + String(_data.radioLastCommandSequence) +
            ",\"last_command_age_ms\":" + (_data.radioHasCommand ? String(_data.radioLastCommandAgeMs) : "null") +
            ",\"remote_control_active\":" + jsonBool(_data.radioRemoteControlActive) +
            ",\"remote_failsafe_count\":" + String(_data.radioRemoteFailsafeCount) +
+           ",\"consecutive_tx_failures\":" + String(_data.radioConsecutiveTxFailures) +
+           ",\"heartbeat_interval_ms\":" + String(_data.radioHeartbeatIntervalMs) +
            ",\"last_tx_age_ms\":" + (_data.radioHasTx ? String(_data.radioLastTxAgeMs) : "null") +
+           ",\"last_tx_success_age_ms\":" + (_data.radioHasTxSuccess ? String(_data.radioLastTxSuccessAgeMs) : "null") +
            ",\"last_rx_age_ms\":" + (_data.radioHasRx ? String(_data.radioLastRxAgeMs) : "null") + "}" +
          ",\"display\":{\"initialized\":" + jsonBool(_data.displayInitialized) + "}" +
          ",\"capabilities\":{\"mobile_drive\":true,\"manual_control\":true,\"autonomous_navigation\":true,\"ultrasonic\":true,\"dual_ir\":true,\"environmental_sensing\":true,\"imu\":true,\"wifi\":true,\"nrf24\":true,\"local_oled\":true}" +
          "}";
+  json.remove(json.length() - 1);
+  auto appendKey = [&json](const char* key) {
+    json += ',';
+    json += char(34);
+    json += key;
+    json += char(34);
+    json += ':';
+  };
+  appendKey("lastAcceptedCommand"); json += char(34); json += jsonEscape(_lastAcceptedCommand); json += char(34);
+  appendKey("lastAppliedCommand"); json += char(34); json += jsonEscape(_lastAppliedCommand); json += char(34);
+  appendKey("lastStopReason"); json += char(34); json += jsonEscape(_lastStopReason); json += char(34);
+  appendKey("commandAcceptedMs"); json += String(_lastCommandAcceptedMs);
+  appendKey("commandAppliedMs"); json += String(_lastCommandAppliedMs);
+  appendKey("commandAgeMs"); json += _lastCommandAcceptedMs == 0 ? "null" : String(millis() - _lastCommandAcceptedMs);
+  appendKey("handlerApplyLagMs"); json += _lastCommandAppliedMs == 0 || _lastCommandAppliedMs < _lastCommandAcceptedMs ? "null" : String(_lastCommandAppliedMs - _lastCommandAcceptedMs);
+  appendKey("httpErrorCount"); json += String(_httpErrorCount);
+  appendKey("httpTimeoutCount"); json += String(_server.timeoutCount());
+  appendKey("wifiReconnectCount"); json += String(_wifiReconnectCount);
+  appendKey("softApChannel"); json += String(_data.softApChannel);
+  appendKey("softApClients"); json += String(_data.softApClients);
+  appendKey("radioEnabled"); json += jsonBool(_data.radioEnabled);
+  appendKey("freeHeap"); json += String(_data.freeHeap);
+  appendKey("minimumFreeHeap"); json += String(_data.minimumFreeHeap);
+  appendKey("psramSize"); json += String(_data.psramSize);
+  appendKey("resetReason"); json += char(34); json += jsonEscape(_data.resetReason); json += char(34);
+  appendKey("maximumServiceLoopGapMs"); json += String(_data.maximumServiceLoopGapMs);
+  json += '}';
   _server.send(200, "application/json", json);
 }

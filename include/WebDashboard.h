@@ -4,12 +4,12 @@
 #include <Arduino.h>
 #include <Preferences.h>
 #include <WiFi.h>
-#include <WebServer.h>
+#include "PriorityWebServer.h"
 
 struct DashboardData {
   String product = "PIKU 2.1 Rev A";
-  String firmware = "2.1.0-revA-stage2";
-  String stage = "STAGE-2";
+  String firmware = "2.1.0-revA-stage4-cps-wifi";
+  String stage = "STAGE-4-CPS";
   String stage2Status = "ACTIVE";
   unsigned long uptimeMs = 0;
   float temperature = NAN;
@@ -17,19 +17,29 @@ struct DashboardData {
   float humidity = NAN;
   bool humidityValid = false;
   unsigned long environmentSampleAgeMs = 0;
+  unsigned long dhtErrorCount = 0;
   int gasValue = 0;
   int gasFilteredValue = 0;
   float frontDistance = 0.0f;
   bool distanceValid = false;
-  String ultrasonicState = "CLEAR_NO_ECHO";
+  String ultrasonicState = "STALE";
+  unsigned long distanceSampleAgeMs = 0;
   unsigned long distanceSampleSequence = 0;
+  unsigned long ultrasonicInvalidCount = 0;
+  unsigned long ultrasonicFaultCount = 0;
   int servoAngle = 90;
   String scanOrientation = "FRONT";
   bool manualInspectionObstacle = false;
   String manualInspectionOrientation = "NONE";
   bool mq2Warmup = true;
+  unsigned long mq2SampleAgeMs = 0;
+  unsigned long mq2WarmupAgeMs = 0;
   bool flameDetected = false;
-  int flameRaw = HIGH;
+  String flameState = "CLEAR";
+  int flameDigitalLevel = HIGH;
+  bool flameRawActive = false;
+  bool flameSampleValid = false;
+  unsigned long flameSampleAgeMs = 0;
   int leftIrRaw = HIGH;
   int rightIrRaw = HIGH;
   bool leftObstacle = false;
@@ -42,6 +52,31 @@ struct DashboardData {
   int speedPercent = 60;
   String obstacleDecision = "CLEAR";
   String navigationDecision = "IDLE";
+  String autoNavigationState = "IDLE";
+  String autoIrZoneState = "CLEAR";
+  String autoAvoidanceSource = "NONE";
+  String autoPreferredPath = "NONE";
+  uint8_t autoObstacleRecoveryAttempts = 0;
+  uint16_t autoBlockedRetryCount = 0;
+  float autoTurnTargetDeg = 35.0f;
+  float autoRelativeTurnDeg = 0.0f;
+  String autoSelectedPath = "NONE";
+  String autoTurnCompletionReason = "NONE";
+  String autoScanLeftState = "NOT_SAMPLED";
+  String autoScanFrontState = "NOT_SAMPLED";
+  String autoScanRightState = "NOT_SAMPLED";
+  float autoScanLeftDistanceCm = NAN;
+  float autoScanFrontDistanceCm = NAN;
+  float autoScanRightDistanceCm = NAN;
+  bool autoScanLeftTrusted = false;
+  bool autoScanFrontTrusted = false;
+  bool autoScanRightTrusted = false;
+  String autoHazardRecoveryState = "IDLE";
+  unsigned long autoHazardClearElapsedMs = 0;
+  unsigned long autoHazardClearRemainingMs = 0;
+  String autoStuckState = "MONITORING";
+  uint8_t autoStuckRecoveryAttempts = 0;
+  String autoStuckLastReason = "NONE";
   String gasStatus = "DISABLED";
   String safetyState = "SAFE";
   String alarmReason = "NONE";
@@ -50,7 +85,7 @@ struct DashboardData {
   String controlMode = "AUTO";
   String turnMode = "PIVOT";
   String softApIp = "0.0.0.0";
-  String localHostname = "piku.local";
+  String localHostname = "piku21.local";
   bool mdnsActive = false;
   bool staConfigured = false;
   String staSsid = "";
@@ -59,9 +94,19 @@ struct DashboardData {
   String staIp = "0.0.0.0";
   int staRssi = 0;
   int staSignalQuality = 0;
+  int softApChannel = 0;
+  int softApClients = 0;
+  uint32_t freeHeap = 0;
+  uint32_t minimumFreeHeap = 0;
+  uint32_t psramSize = 0;
+  String resetReason;
+  unsigned long maximumServiceLoopGapMs = 0;
 
   bool imuInitialized = false;
   bool imuHealthy = false;
+  String imuHealthState = "NOT_INITIALIZED";
+  unsigned long imuErrorCount = 0;
+  unsigned long imuConsecutiveFailures = 0;
   float accelX = NAN;
   float accelY = NAN;
   float accelZ = NAN;
@@ -75,6 +120,7 @@ struct DashboardData {
   unsigned long imuSampleAgeMs = 0;
 
   bool radioInitialized = false;
+  bool radioEnabled = true;
   bool radioChipDetected = false;
   bool radioListening = false;
   int radioChannel = 76;
@@ -89,15 +135,20 @@ struct DashboardData {
   unsigned long radioDuplicateCommands = 0;
   String radioHardware = "ERROR";
   String radioPeer = "UNSEEN";
+  String radioStatus = "PEER_UNSEEN";
   String radioLastCommand = "NONE";
   unsigned int radioLastCommandSequence = 0;
   unsigned long radioLastCommandAgeMs = 0;
   bool radioHasCommand = false;
   bool radioRemoteControlActive = false;
   unsigned long radioRemoteFailsafeCount = 0;
+  unsigned long radioConsecutiveTxFailures = 0;
+  unsigned long radioHeartbeatIntervalMs = 0;
   unsigned long radioLastTxAgeMs = 0;
+  unsigned long radioLastTxSuccessAgeMs = 0;
   unsigned long radioLastRxAgeMs = 0;
   bool radioHasTx = false;
+  bool radioHasTxSuccess = false;
   bool radioHasRx = false;
 
   bool displayInitialized = false;
@@ -118,9 +169,17 @@ enum class DriveCommandSource {
 
 class WebDashboard {
 public:
+  using CommandAcceptedCallback = void (*)(const String&, unsigned long, unsigned long);
+  using ModeAcceptedCallback = void (*)(const String&);
+
   WebDashboard();
-  void begin(const char* ssid, const char* password, const char* staSsid = "", const char* staPassword = "");
+  void begin(const char* ssid, const char* password);
   void loop();
+  void updateBackground();
+  void setControlCallbacks(CommandAcceptedCallback commandCallback, ModeAcceptedCallback modeCallback);
+  bool consumeControlActivity();
+  void markCommandApplied(const String& command, unsigned long sequence, const String& stopReason);
+  void markStopApplied(const String& stopReason);
   void setData(const DashboardData& data);
   void setNavigationDecision(const String& decision);
   void setControlMode(const String& mode);
@@ -139,10 +198,11 @@ public:
   bool consumeAlarmTestRequest();
   unsigned long modeCommandCounter() const;
   unsigned long lastCommandReceivedMs() const;
+  unsigned long pendingCommandSequence() const;
   IPAddress localIP() const;
 
 private:
-  WebServer _server;
+  PriorityWebServer _server;
   DashboardData _data;
   bool _initialized;
   Preferences _preferences;
@@ -163,6 +223,11 @@ private:
   bool _mdnsStarted;
   String _staSsid;
   String _staPassword;
+  String _lkgSsid;
+  String _lkgPassword;
+  bool _hasValidatedLkg;
+  bool _candidatePending;
+  unsigned long _candidateConnectedSinceMs;
   unsigned long _lastStaAttemptMs;
   bool _alarmEnabled;
   bool _alarmMuted;
@@ -170,6 +235,17 @@ private:
   unsigned long _modeCommandCounter;
   unsigned long _lastCommandReceivedMs;
   unsigned long _lastCommandSequence;
+  unsigned long _pendingCommandSequence;
+  unsigned long _lastCommandAcceptedMs;
+  unsigned long _lastCommandAppliedMs;
+  String _lastAcceptedCommand;
+  String _lastAppliedCommand;
+  String _lastStopReason;
+  unsigned long _httpErrorCount;
+  unsigned long _wifiReconnectCount;
+  bool _controlActivity;
+  CommandAcceptedCallback _commandAcceptedCallback;
+  ModeAcceptedCallback _modeAcceptedCallback;
   unsigned long _lastWiFiUpdateMs;
   unsigned long _lastWiFiTelemetryMs;
   String _pendingCommand;
@@ -178,7 +254,7 @@ private:
   ManualSensorHeadCommand _pendingManualSensorHeadCommand;
   struct WiFiTelemetryCache {
     String softApIp = "0.0.0.0";
-    String localHostname = "piku.local";
+    String localHostname = "piku21.local";
     bool mdnsActive = false;
     bool staConfigured = false;
     String staSsid = "";
@@ -187,6 +263,8 @@ private:
     String staIp = "0.0.0.0";
     int staRssi = 0;
     int staSignalQuality = 0;
+    int softApChannel = 0;
+    int softApClients = 0;
   } _wifiTelemetry;
 
   void handleRoot();
@@ -205,6 +283,7 @@ private:
   void handleWifiScan();
   void handleWifiConnect();
   void handleWifiForget();
+  void handleWifiReconnect();
   void handleModeAuto();
   void handleModeManual();
   void handleControlForward();
@@ -214,9 +293,12 @@ private:
   void handleControlStop();
   void applyMode(const String& mode);
   void applyTurnMode(const String& mode);
-  void applyCommand(const String& command, unsigned long sequence = 0, bool sequenced = false);
+  bool applyCommand(const String& command, unsigned long sequence = 0, bool sequenced = false);
   void configureSta(const String& ssid, const String& password, bool persist);
-  void loadSavedStaCredentials(const char* fallbackSsid, const char* fallbackPassword);
+  void loadSavedStaCredentials();
+  void persistCandidateAsLkg();
+  void handleCandidateFailure(unsigned long now);
+  void enterSoftApOnly();
   void clearStaCredentials();
   void updateWiFi();
   void refreshWiFiTelemetry(bool force = false);
@@ -226,6 +308,9 @@ private:
   void setStaStateFromWiFiStatus();
   const char* staStateName(StaState state) const;
   void sendWifiScanJson();
+  bool wifiProvisioningAllowed();
+  void prepareControlResponse();
+  void sendError(int status, const char* contentType, const char* body);
   int calculateSignalQuality(int rssi) const;
   void addCoordinatorCors();
   bool controlOriginAllowed();

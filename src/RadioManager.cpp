@@ -7,9 +7,14 @@
 RadioManager::RadioManager()
     : radio_(PinConfig::NRF24_CE, PinConfig::NRF24_CSN, RobotConfig::NRF_SPI_SPEED_HZ) {
   snapshot_.channel = RobotConfig::NRF_CHANNEL;
+  snapshot_.heartbeatIntervalMs = RobotConfig::NRF_OFFLINE_HEARTBEAT_INTERVAL_MS;
 }
 
 bool RadioManager::begin() {
+  if (!RobotConfig::ENABLE_NRF24) {
+    Serial.println("[Radio] DISABLED by RobotConfig");
+    return false;
+  }
   snapshot_.initialized = false;
   snapshot_.chipDetected = false;
   snapshot_.listening = false;
@@ -43,13 +48,22 @@ bool RadioManager::begin() {
   return true;
 }
 
-void RadioManager::update(uint8_t alarmMask) {
+void RadioManager::update(uint8_t alarmMask, bool allowTransmit) {
   if (!snapshot_.initialized) return;
-  pollReceive();
+  const unsigned long now = millis();
+  if (lastRxPollMs_ == 0 || now - lastRxPollMs_ >= RobotConfig::NRF_RX_POLL_INTERVAL_MS) {
+    lastRxPollMs_ = now;
+    pollReceive();
+  }
   // Let the application apply an RX command before a potentially retrying TX.
   if (commandPending_) return;
-  const unsigned long now = millis();
-  if (lastHeartbeatMs_ == 0 || now - lastHeartbeatMs_ >= RobotConfig::NRF_HEARTBEAT_INTERVAL_MS) {
+  if (!allowTransmit) return;
+  const unsigned long heartbeatInterval =
+    (!snapshot_.peerEverSeen || snapshot_.consecutiveTxFailures > 0)
+      ? RobotConfig::NRF_OFFLINE_HEARTBEAT_INTERVAL_MS
+      : RobotConfig::NRF_HEARTBEAT_INTERVAL_MS;
+  snapshot_.heartbeatIntervalMs = heartbeatInterval;
+  if (lastHeartbeatMs_ == 0 || now - lastHeartbeatMs_ >= heartbeatInterval) {
     lastHeartbeatMs_ = now;
     sendHeartbeat(alarmMask);
   }
@@ -78,6 +92,8 @@ bool RadioManager::pollReceive() {
     snapshot_.lastSourceNode = packet.sourceNode;
     snapshot_.peerEverSeen = true;
     snapshot_.lastPeerSeenMs = snapshot_.lastRxMs;
+    snapshot_.consecutiveTxFailures = 0;
+    snapshot_.heartbeatIntervalMs = RobotConfig::NRF_HEARTBEAT_INTERVAL_MS;
 
     // Node uptime distinguishes a sender restart from ordinary sequence wrap.
     if (hasNodeUptime_ && lastNodeUptimeMs_ > packet.uptimeMs &&
@@ -113,8 +129,12 @@ void RadioManager::sendHeartbeat(uint8_t alarmMask) {
     snapshot_.lastTxSuccessMs = snapshot_.lastTxMs;
     snapshot_.peerEverSeen = true;
     snapshot_.lastPeerSeenMs = snapshot_.lastTxMs;
+    snapshot_.consecutiveTxFailures = 0;
+    snapshot_.heartbeatIntervalMs = RobotConfig::NRF_HEARTBEAT_INTERVAL_MS;
   } else {
     ++snapshot_.txFailure;
+    ++snapshot_.consecutiveTxFailures;
+    snapshot_.heartbeatIntervalMs = RobotConfig::NRF_OFFLINE_HEARTBEAT_INTERVAL_MS;
   }
   radio_.startListening();
   snapshot_.listening = true;
@@ -207,11 +227,21 @@ const char* RadioManager::lastCommandName() const {
   return commandName(static_cast<RadioCommand>(snapshot_.lastCommand));
 }
 const char* RadioManager::hardwareStateName() const {
+  if (!RobotConfig::ENABLE_NRF24) return "DISABLED";
   return snapshot_.initialized && snapshot_.chipDetected ? "READY" : "ERROR";
 }
 const char* RadioManager::peerStateName() const {
   if (!snapshot_.peerEverSeen) return "UNSEEN";
   return millis() - snapshot_.lastPeerSeenMs <= RobotConfig::NRF_PEER_STALE_MS ? "ONLINE" : "STALE";
+}
+const char* RadioManager::communicationStateName() const {
+  if (!RobotConfig::ENABLE_NRF24) return "DISABLED";
+  if (!snapshot_.initialized || !snapshot_.chipDetected) return "ERROR";
+  if (!snapshot_.peerEverSeen ||
+      millis() - snapshot_.lastPeerSeenMs > RobotConfig::NRF_PEER_STALE_MS) {
+    return "PEER_UNSEEN";
+  }
+  return "PEER_SEEN";
 }
 const char* RadioManager::dataRateName() const { return "250KBPS"; }
 const char* RadioManager::paLevelName() const { return "LOW"; }

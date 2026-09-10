@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <esp_system.h>
 #include <SPI.h>
 #include <Wire.h>
 #include "BuzzerManager.h"
@@ -19,6 +20,7 @@
 #include "WiFiConfig.h"
 
 bool serviceLoop();
+bool handleManualControl();
 void publishCurrentTelemetry(bool force = false);
 void triggerObstacleWarning();
 void syncDashboardState(const String& controlMode);
@@ -73,6 +75,7 @@ String manualMotorDisplayState = "";
 String currentServoPosition = "FRONT";
 NavigationManager navigation(motors,
                              sensors,
+                             imu,
                              servoScanner,
                              safety,
                              dashboard,
@@ -89,14 +92,80 @@ unsigned long lastManualGuardRequestMs = 0;
 unsigned long lastManualGuardSequence = 0;
 float lastManualFrontDistance = -1;
 bool criticalStopLatched = false;
+bool criticalStopRequiresManualRearm = false;
 bool manualForwardBlockedByUltrasonic = false;
 bool manualMovementActive = false;
 bool remoteMovementLeaseActive = false;
 unsigned long lastRemoteMovementCommandMs = 0;
+bool allowSlowOutputsThisPass = true;
+unsigned long lastServiceLoopStartedMs = 0;
+
+const char* resetReasonName(esp_reset_reason_t reason) {
+  switch (reason) {
+    case ESP_RST_POWERON: return "POWER_ON";
+    case ESP_RST_SW: return "SOFTWARE";
+    case ESP_RST_PANIC: return "PANIC";
+    case ESP_RST_INT_WDT: return "INTERRUPT_WATCHDOG";
+    case ESP_RST_TASK_WDT: return "TASK_WATCHDOG";
+    case ESP_RST_WDT: return "WATCHDOG";
+    case ESP_RST_DEEPSLEEP: return "DEEP_SLEEP";
+    case ESP_RST_BROWNOUT: return "BROWNOUT";
+    default: return "OTHER";
+  }
+}
 
 void stopMotors() {
   motors.stop();
   manualMovementActive = false;
+}
+
+void setRemoteMovementLeaseActive(bool active) {
+  remoteMovementLeaseActive = active;
+  radio.setRemoteControlActive(active);
+}
+
+void onDashboardCommandAccepted(const String& command,
+                                unsigned long sequence,
+                                unsigned long acceptedMs) {
+  (void)acceptedMs;
+  if (dashboard.getPendingCommandSource() == DriveCommandSource::Dashboard) {
+    setRemoteMovementLeaseActive(false);
+  }
+  if (command == "STOP") {
+    // MotorController::stop() writes PWM duty zero before changing GPIO state.
+    // This callback runs inside /cmd before WebServer formats its response.
+    stopMotors();
+    manualMotorDisplayState = "STOP";
+    dashboardData.motorState = "STOP";
+    dashboardData.navigationDecision = "OPERATOR_STOP";
+    dashboard.markCommandApplied("STOP", sequence, "OPERATOR_STOP");
+    if (dashboard.getControlMode() == "AUTO") {
+      navigation.notifyOperatorStop();
+    }
+    return;
+  }
+
+  if (dashboard.getControlMode() != "MANUAL" ||
+      manualSensorHeadOperation.state != ManualSensorHeadState::Idle ||
+      currentServoPosition != "FRONT") {
+    return;
+  }
+
+  // Refresh only control-critical inputs before applying motion. DHT, IMU,
+  // OLED, nRF and serial work remain outside the HTTP handler.
+  sensors.updateControlSensors();
+  safety.update(sensors.snapshot());
+  handleManualControl();
+}
+
+void onDashboardModeAccepted(const String& mode) {
+  setRemoteMovementLeaseActive(false);
+  stopMotors();
+  navigation.cancelForModeChange();
+  manualMotorDisplayState = mode == "MANUAL" ? "STOP" : "";
+  dashboardData.motorState = "STOP";
+  dashboardData.navigationDecision = "MODE_CHANGE_STOP";
+  dashboard.markStopApplied("MODE_CHANGE");
 }
 
 void forward() {
@@ -137,29 +206,24 @@ String getGasStatus(const SensorSnapshot& snapshot) {
     return "DISABLED";
   }
   if (snapshot.mq2Warmup) {
-    return "WARMUP";
+    return "WARMING";
   }
-  if (snapshot.gasFiltered >= RobotConfig::GAS_HIGH_RISK_THRESHOLD) {
-    return "HIGH";
+  if (snapshot.gasFiltered >= RobotConfig::GAS_HIGH_RELATIVE_THRESHOLD) {
+    return "HIGH_RELATIVE";
   }
-  if (snapshot.gasFiltered >= RobotConfig::GAS_CAUTION_THRESHOLD) {
-    return "CAUTION";
+  if (snapshot.gasFiltered >= RobotConfig::GAS_ELEVATED_RELATIVE_THRESHOLD) {
+    return "ELEVATED_RELATIVE";
   }
-  return "SAFE";
+  return "LOW_RELATIVE";
 }
 
 uint8_t currentEnvironmentalAlarmMask() {
   const SensorSnapshot& snapshot = sensors.snapshot();
   uint8_t mask = 0;
-  if (snapshot.flameDetected) mask |= 0x01;
-  if (!snapshot.mq2Warmup && snapshot.gasFiltered >= RobotConfig::GAS_HIGH_RISK_THRESHOLD) mask |= 0x02;
+  if (snapshot.flameSampleValid && snapshot.flameDetected) mask |= 0x01;
+  if (!snapshot.mq2Warmup && snapshot.gasFiltered >= RobotConfig::GAS_HIGH_RELATIVE_THRESHOLD) mask |= 0x02;
   if (snapshot.temperatureValid && snapshot.temperature >= RobotConfig::TEMP_CRITICAL_C) mask |= 0x04;
   return mask;
-}
-
-void setRemoteMovementLeaseActive(bool active) {
-  remoteMovementLeaseActive = active;
-  radio.setRemoteControlActive(active);
 }
 
 const char* radioMovementCommandName(RadioCommand command) {
@@ -179,28 +243,21 @@ bool processRadioCommand() {
   if (event.command == RadioCommand::Stop) {
     setRemoteMovementLeaseActive(false);
     dashboard.queueRadioCommand("STOP");
-    if (motors.getState() != MotorState::Stopped) {
-      stopMotors();
-    }
+    if (motors.getState() != MotorState::Stopped) stopMotors();
     manualMotorDisplayState = "STOP";
     return true;
   }
 
-  // Never let a non-STOP radio packet replace an already pending STOP from
-  // either control transport.
+  // A fail-safe STOP from either transport cannot be displaced by nRF input.
   if (dashboard.getPendingCommand() == "STOP") {
     setRemoteMovementLeaseActive(false);
     return true;
   }
 
-  // Direction and speed commands never change mode and cannot fight AUTO.
-  if (dashboard.getControlMode() != "MANUAL") {
-    return true;
-  }
+  // Direction and speed packets never change mode or compete with AUTO.
+  if (dashboard.getControlMode() != "MANUAL") return true;
 
   if (event.command == RadioCommand::Speed) {
-    // RadioManager already clamps the byte; this queue reaches the same
-    // MotorController percentage mapping used by the dashboard.
     dashboard.queueRadioSpeedPercent(event.value);
     return true;
   }
@@ -215,12 +272,6 @@ bool processRadioCommand() {
 
 bool enforceRemoteCommandTimeout() {
   if (!remoteMovementLeaseActive) return false;
-
-  // A dashboard movement/STOP command explicitly takes command ownership.
-  if (dashboard.getPendingCommandSource() == DriveCommandSource::Dashboard) {
-    setRemoteMovementLeaseActive(false);
-    return false;
-  }
   if (dashboard.getControlMode() != "MANUAL") {
     setRemoteMovementLeaseActive(false);
     return false;
@@ -231,9 +282,9 @@ bool enforceRemoteCommandTimeout() {
 
   stopMotors();
   manualMotorDisplayState = "STOP";
-  manualMovementActive = false;
   dashboard.setPendingCommand("");
   dashboardData.navigationDecision = "RADIO_FAILSAFE_STOP";
+  dashboard.markStopApplied("RADIO_DEADMAN");
   syncDashboardState("MANUAL");
   setRemoteMovementLeaseActive(false);
   radio.noteRemoteFailsafe();
@@ -282,9 +333,15 @@ void publishCurrentTelemetry(bool force) {
     : logicalDashboardScanAngle(currentServoPosition);
   dashboardData.temperatureValid = snapshot.temperatureValid;
   dashboardData.humidityValid = snapshot.humidityValid;
-  dashboardData.environmentSampleAgeMs = sampleAge(snapshot.environmentSampleMs, now);
+  dashboardData.environmentSampleAgeMs = sampleAge(snapshot.environmentLastSuccessMs, now);
+  dashboardData.distanceSampleAgeMs = sampleAge(snapshot.distanceSampleMs, now);
+  dashboardData.mq2SampleAgeMs = sampleAge(snapshot.mq2SampleMs, now);
+  dashboardData.flameSampleAgeMs = sampleAge(snapshot.flameSampleMs, now);
   dashboardData.imuInitialized = imuState.initialized;
   dashboardData.imuHealthy = imuState.healthy;
+  dashboardData.imuHealthState = imuState.healthState;
+  dashboardData.imuErrorCount = imuState.errorCount;
+  dashboardData.imuConsecutiveFailures = imuState.consecutiveFailures;
   dashboardData.accelX = imuState.accelX;
   dashboardData.accelY = imuState.accelY;
   dashboardData.accelZ = imuState.accelZ;
@@ -295,8 +352,9 @@ void publishCurrentTelemetry(bool force) {
   dashboardData.pitch = imuState.pitch;
   dashboardData.imuTemperature = imuState.temperature;
   dashboardData.motionState = imuState.motionState;
-  dashboardData.imuSampleAgeMs = sampleAge(imuState.sampleMs, now);
+  dashboardData.imuSampleAgeMs = sampleAge(imuState.lastSuccessMs, now);
   dashboardData.radioInitialized = radioState.initialized;
+  dashboardData.radioEnabled = RobotConfig::ENABLE_NRF24;
   dashboardData.radioChipDetected = radioState.chipDetected;
   dashboardData.radioListening = radioState.listening;
   dashboardData.radioChannel = radioState.channel;
@@ -311,17 +369,25 @@ void publishCurrentTelemetry(bool force) {
   dashboardData.radioDuplicateCommands = radioState.duplicateCommands;
   dashboardData.radioHardware = radio.hardwareStateName();
   dashboardData.radioPeer = radio.peerStateName();
+  dashboardData.radioStatus = radio.communicationStateName();
   dashboardData.radioLastCommand = radio.lastCommandName();
   dashboardData.radioLastCommandSequence = radioState.lastCommandSequence;
   dashboardData.radioHasCommand = radioState.hasLastCommand;
   dashboardData.radioLastCommandAgeMs = sampleAge(radioState.lastCommandMs, now);
   dashboardData.radioRemoteControlActive = radioState.remoteControlActive;
   dashboardData.radioRemoteFailsafeCount = radioState.remoteFailsafeCount;
+  dashboardData.radioConsecutiveTxFailures = radioState.consecutiveTxFailures;
+  dashboardData.radioHeartbeatIntervalMs = radioState.heartbeatIntervalMs;
   dashboardData.radioHasTx = radioState.lastTxMs != 0;
+  dashboardData.radioHasTxSuccess = radioState.lastTxSuccessMs != 0;
   dashboardData.radioHasRx = radioState.lastRxMs != 0;
   dashboardData.radioLastTxAgeMs = sampleAge(radioState.lastTxMs, now);
+  dashboardData.radioLastTxSuccessAgeMs = sampleAge(radioState.lastTxSuccessMs, now);
   dashboardData.radioLastRxAgeMs = sampleAge(radioState.lastRxMs, now);
   dashboardData.displayInitialized = display.initialized();
+  dashboardData.freeHeap = ESP.getFreeHeap();
+  dashboardData.minimumFreeHeap = ESP.getMinFreeHeap();
+  dashboardData.psramSize = ESP.getPsramSize();
   dashboardPublisher.publishSensorReadings(currentServoPosition,
                                            publishedServoAngle,
                                            snapshot,
@@ -341,7 +407,8 @@ void publishCurrentTelemetry(bool force) {
                                            dashboard.getTurnMode(),
                                            motors.getStateName(),
                                            manualMotorDisplayState,
-                                           navigationStatus);
+                                           navigationStatus,
+                                           allowSlowOutputsThisPass);
   lastDashboardPublishMs = now;
 }
 
@@ -515,10 +582,28 @@ bool updateManualSensorHeadOperation() {
 }
 
 bool serviceLoop() {
+  const unsigned long serviceStartedMs = millis();
+  if (lastServiceLoopStartedMs != 0) {
+    const unsigned long gap = serviceStartedMs - lastServiceLoopStartedMs;
+    if (gap > dashboardData.maximumServiceLoopGapMs) {
+      dashboardData.maximumServiceLoopGapMs = gap;
+    }
+  }
+  lastServiceLoopStartedMs = serviceStartedMs;
   dashboard.loop();
-  radio.update(currentEnvironmentalAlarmMask());
-  const bool radioCommandChanged = processRadioCommand();
-  // Apply dashboard or radio fail-safe STOP before sensor, OLED, or telemetry work.
+  const bool controlActivity = dashboard.consumeControlActivity();
+  bool radioCommandChanged = false;
+  if (!controlActivity) {
+    // Poll bounded RX on otherwise idle HTTP passes. Periodic TX is limited to
+    // stopped MANUAL passes so it cannot add retry jitter to active driving.
+    const bool allowRadioTransmit = dashboard.getPendingCommand().length() == 0 &&
+                                    dashboard.getControlMode() == "MANUAL" &&
+                                    motors.getState() == MotorState::Stopped;
+    radio.update(currentEnvironmentalAlarmMask(), allowRadioTransmit);
+    radioCommandChanged = processRadioCommand();
+  }
+  const bool controlPending = dashboard.getPendingCommand().length() > 0;
+  // Apply the operator's fail-safe STOP before sensor, TFT, or telemetry work.
   // Leave the command pending so the existing Manual/AUTO handlers retain
   // their state updates and AUTO stop-latch behavior.
   if (dashboard.getPendingCommand() == "STOP" &&
@@ -527,25 +612,38 @@ bool serviceLoop() {
     manualMotorDisplayState = "STOP";
   }
   const bool remoteFailsafeTriggered = enforceRemoteCommandTimeout();
+  const bool allowBackgroundWork = !controlActivity && !controlPending &&
+                                   !radioCommandChanged && !remoteFailsafeTriggered;
   int requestedSpeedPercent = 0;
   const bool speedChanged = dashboard.consumeSpeedPercent(requestedSpeedPercent);
   if (speedChanged) {
     motors.setSpeedPercent(requestedSpeedPercent);
   }
-  sensors.update();
+  if (allowBackgroundWork) {
+    sensors.update();
+  } else {
+    sensors.updateControlSensors();
+  }
   safety.update(sensors.snapshot());
   if (safety.isCritical()) {
     if (!criticalStopLatched) {
       criticalStopLatched = true;
       criticalStopModeCommandCounter = dashboard.modeCommandCounter();
     }
+    if (safety.hasNonRecoverableCriticalHazard()) {
+      criticalStopRequiresManualRearm = true;
+    }
     if (motors.getState() != MotorState::Stopped) stopMotors();
     setRemoteMovementLeaseActive(false);
     manualMotorDisplayState = "STOP";
     dashboard.setPendingCommand("");
     dashboardData.navigationDecision = "SAFETY_STOP";
+    dashboard.markStopApplied("CRITICAL_SAFETY");
   }
-  imu.update();
+  dashboard.updateBackground();
+  if (allowBackgroundWork) {
+    imu.update();
+  }
   bool manualDeadmanTriggered = false;
   if (dashboard.getControlMode() == "MANUAL" &&
       manualMovementActive &&
@@ -556,6 +654,7 @@ bool serviceLoop() {
     manualMotorDisplayState = "STOP";
     dashboard.setPendingCommand("");
     dashboardData.navigationDecision = "MANUAL_DEADMAN_STOP";
+    dashboard.markStopApplied("MANUAL_DEADMAN");
     syncDashboardState("MANUAL");
     manualDeadmanTriggered = true;
     Serial.println("Manual command timeout. Motors stopped.");
@@ -580,6 +679,7 @@ bool serviceLoop() {
     manualMotorDisplayState = "STOP";
     // Preserve a directional request so Manual mode can recenter and revalidate FRONT.
     dashboardData.navigationDecision = "MANUAL_INSPECTION_STOP";
+    dashboard.markStopApplied("MANUAL_SIDE_OBSTACLE");
   }
 
   if (safety.isCritical()) {
@@ -595,72 +695,63 @@ bool serviceLoop() {
     buzzer.setMode(BuzzerMode::Off);
   }
   buzzer.update();
+  allowSlowOutputsThisPass = allowBackgroundWork;
   publishCurrentTelemetry(safetyChanged);
+  allowSlowOutputsThisPass = true;
   return safetyChanged;
 }
 bool handleManualControl() {
   String command = dashboard.getPendingCommand();
-  const DriveCommandSource commandSource = dashboard.getPendingCommandSource();
+  const unsigned long commandSequence = dashboard.pendingCommandSequence();
 
   if (command.length() == 0) {
     return false;
   }
 
-  const unsigned long commandReceivedMs = commandSource == DriveCommandSource::Radio
-    ? lastRemoteMovementCommandMs
-    : dashboard.lastCommandReceivedMs();
-  const unsigned long commandTimeoutMs = commandSource == DriveCommandSource::Radio
-    ? RobotConfig::NRF_REMOTE_COMMAND_TIMEOUT_MS
-    : RobotConfig::MANUAL_COMMAND_TIMEOUT_MS;
-  if (command != "STOP" && millis() - commandReceivedMs >= commandTimeoutMs) {
+  if (command != "STOP" &&
+      millis() - dashboard.lastCommandReceivedMs() >= RobotConfig::MANUAL_COMMAND_TIMEOUT_MS) {
     stopMotors();
-    if (commandSource == DriveCommandSource::Radio) {
-      setRemoteMovementLeaseActive(false);
-      radio.noteRemoteFailsafe();
-    }
     manualMotorDisplayState = "STOP";
     dashboard.setPendingCommand("");
     dashboardData.navigationDecision = "MANUAL_STALE_COMMAND_STOP";
+    dashboard.markCommandApplied("STOP", commandSequence, "MANUAL_DEADMAN");
     syncDashboardState("MANUAL");
     return false;
   }
 
   if (safety.blocksMotion() && command != "STOP") {
     stopMotors();
-    if (commandSource == DriveCommandSource::Radio) setRemoteMovementLeaseActive(false);
     manualMotorDisplayState = "STOP";
     dashboard.setPendingCommand("");
     dashboardData.navigationDecision = "SAFETY_STOP";
+    dashboard.markCommandApplied("STOP", commandSequence, "SAFETY_INTERLOCK");
     syncDashboardState("MANUAL");
     return false;
   }
 
   if (command == "FORWARD" && manualForwardBlockedByUltrasonic) {
     stopMotors();
-    if (commandSource == DriveCommandSource::Radio) setRemoteMovementLeaseActive(false);
     manualMotorDisplayState = "STOP";
     dashboard.setPendingCommand("");
     dashboardData.navigationDecision = "MANUAL_FORWARD_HOLD";
+    dashboard.markCommandApplied("STOP", commandSequence, "ULTRASONIC_HOLD");
     syncDashboardState("MANUAL");
     return false;
   }
 
   if (command == "FORWARD" && safety.blocksManualForwardMotion()) {
     stopMotors();
-    if (commandSource == DriveCommandSource::Radio) setRemoteMovementLeaseActive(false);
     manualMotorDisplayState = "STOP";
     dashboard.setPendingCommand("");
     dashboardData.navigationDecision = safety.obstacleDecision(sensors.snapshot()) == "ULTRASONIC_BLOCK"
       ? "FORWARD_BLOCKED_ULTRASONIC"
       : "FORWARD_BLOCKED_BOTH_IR";
+    dashboard.markCommandApplied("STOP", commandSequence, "OBSTACLE_INTERLOCK");
     syncDashboardState("MANUAL");
     return false;
   }
 
   String currentManualState = manualMotorDisplayState.length() > 0 ? manualMotorDisplayState : motors.getStateName();
-  if (commandSource == DriveCommandSource::Dashboard) {
-    setRemoteMovementLeaseActive(false);
-  }
   if (command != "STOP") {
     manualMovementActive = true;
   }
@@ -669,9 +760,9 @@ bool handleManualControl() {
   dashboard.setPendingCommand("");
   if (command == "STOP") {
     manualMovementActive = false;
-    setRemoteMovementLeaseActive(false);
   }
   if (!result.executed) {
+    dashboard.markCommandApplied("STOP", commandSequence, "COMMAND_REJECTED");
     return false;
   }
 
@@ -680,6 +771,9 @@ bool handleManualControl() {
   }
   manualMotorDisplayState = result.motorDisplayState;
   dashboardData.navigationDecision = result.navigationDecision;
+  dashboard.markCommandApplied(command,
+                               commandSequence,
+                               command == "STOP" ? "OPERATOR_STOP" : "NONE");
   syncDashboardState("MANUAL");
   return true;
 }
@@ -730,26 +824,36 @@ void updateManualMode() {
           snapshot.distanceCm <= RobotConfig::MANUAL_FORWARD_STOP_CM) {
         manualForwardBlockedByUltrasonic = true;
         stopMotors();
-        setRemoteMovementLeaseActive(false);
         manualMotorDisplayState = "STOP";
         dashboard.setPendingCommand("");
         dashboardData.navigationDecision = "MANUAL_OBSTACLE_STOP";
+        dashboard.markStopApplied("ULTRASONIC_NEAR");
         syncDashboardState("MANUAL");
         Serial.println("Manual fresh HC-SR04 forward stop.");
       }
-    } else if (snapshot.ultrasonicState == UltrasonicResultState::ClearNoEcho ||
-               snapshot.ultrasonicState == UltrasonicResultState::SensorFault) {
+    } else if (snapshot.ultrasonicState == UltrasonicResultState::ClearNoEcho) {
       manualForwardBlockedByUltrasonic = false;
+    } else if (snapshot.ultrasonicState == UltrasonicResultState::SensorFault ||
+               snapshot.ultrasonicState == UltrasonicResultState::Stale) {
+      manualForwardBlockedByUltrasonic = true;
+      if (motors.getState() == MotorState::Forward) {
+        stopMotors();
+        manualMotorDisplayState = "STOP";
+        dashboard.setPendingCommand("");
+        dashboardData.navigationDecision = "MANUAL_ULTRASONIC_FAULT_STOP";
+        dashboard.markStopApplied("ULTRASONIC_FAULT");
+        syncDashboardState("MANUAL");
+      }
     }
   }
 
   if (motors.getState() == MotorState::Forward &&
       safety.blocksManualForwardMotion()) {
     stopMotors();
-    setRemoteMovementLeaseActive(false);
     manualMotorDisplayState = "STOP";
     dashboard.setPendingCommand("");
     dashboardData.navigationDecision = "FORWARD_BLOCKED_NEAR";
+    dashboard.markStopApplied("NEAR_OBSTACLE");
     syncDashboardState("MANUAL");
     Serial.println("Manual near obstacle stop.");
   }
@@ -808,10 +912,10 @@ void setup() {
   dashboardData.scanOrientation = currentServoPosition;
   dashboardData.displayInitialized = display.initialized();
 
+  dashboardData.resetReason = resetReasonName(esp_reset_reason());
+  dashboard.setControlCallbacks(onDashboardCommandAccepted, onDashboardModeAccepted);
   dashboard.begin(PIKU_SOFTAP_SSID,
-                  PIKU_SOFTAP_PASSWORD,
-                  WiFiConfig::HOME_WIFI_SSID,
-                  WiFiConfig::HOME_WIFI_PASSWORD);
+                  PIKU_SOFTAP_PASSWORD);
   dashboard.setControlMode("MANUAL");
   dashboard.setTurnMode("PIVOT");
   syncDashboardState("MANUAL");
@@ -842,6 +946,11 @@ void loop() {
   }
 
   if (safety.isCritical()) {
+    if (controlMode == "AUTO" &&
+        safety.isAutoRecoverableEnvironmentalHazard() &&
+        !criticalStopRequiresManualRearm) {
+      navigation.updateAuto();
+    }
     publishCurrentTelemetry(true);
     delay(1);
     return;
@@ -850,10 +959,25 @@ void loop() {
   if (criticalStopLatched) {
     if (dashboard.modeCommandCounter() != criticalStopModeCommandCounter) {
       criticalStopLatched = false;
+      criticalStopRequiresManualRearm = false;
       stopMotors();
       dashboardData.navigationDecision = controlMode == "AUTO" ? "AUTO_REARMED" : "MANUAL_CONTROL";
       dashboard.setNavigationDecision(dashboardData.navigationDecision);
     } else if (controlMode == "AUTO") {
+      if (!criticalStopRequiresManualRearm && navigation.environmentalRecoveryInProgress()) {
+        navigation.updateAuto();
+        if (navigation.consumeEnvironmentalRecoveryCompleted()) {
+          criticalStopLatched = false;
+          dashboardData.navigationDecision = "ENVIRONMENTAL_RECOVERY_COMPLETE";
+          dashboard.setNavigationDecision(dashboardData.navigationDecision);
+        } else {
+          publishCurrentTelemetry(true);
+          delay(1);
+          return;
+        }
+      }
+    }
+    if (criticalStopLatched && controlMode == "AUTO") {
       stopMotors();
       dashboardData.navigationDecision = "SAFETY_CLEARED_STOP";
       dashboard.setNavigationDecision(dashboardData.navigationDecision);

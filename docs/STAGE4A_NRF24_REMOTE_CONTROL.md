@@ -1,5 +1,9 @@
 # Stage 4A nRF24 remote movement receiver
 
+> Historical record: this documents the pre-Wi-Fi-first Stage 4A baseline and its
+> build. The packet/command contract remains preserved, but current heartbeat and
+> retry scheduling is superseded by [STAGE4_WIFI_PRIMARY_SYNC.md](STAGE4_WIFI_PRIMARY_SYNC.md).
+
 ## Scope and evidence boundary
 
 This Stage 4A integration extends the existing nRF24 protocol and the proven Manual command path. It does not change the radio addresses or RF settings, Wi-Fi behavior, sensor thresholds, navigation mechanics, motor pins, or PWM calibration. Verification is by static code-path review and a clean PlatformIO build only. No firmware was uploaded and no physical radio or motion test is claimed.

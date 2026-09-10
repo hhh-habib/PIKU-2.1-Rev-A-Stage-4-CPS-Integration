@@ -7,7 +7,7 @@ class RadioManager {
  public:
   RadioManager();
   bool begin();
-  void update(uint8_t alarmMask);
+  void update(uint8_t alarmMask, bool allowTransmit = true);
   bool consumeCommand(RadioCommandEvent& event);
   void setRemoteControlActive(bool active);
   void noteRemoteFailsafe();
@@ -15,6 +15,7 @@ class RadioManager {
   const char* lastCommandName() const;
   const char* hardwareStateName() const;
   const char* peerStateName() const;
+  const char* communicationStateName() const;
   const char* dataRateName() const;
   const char* paLevelName() const;
 
@@ -23,6 +24,7 @@ class RadioManager {
   RadioSnapshot snapshot_;
   uint16_t sequence_ = 0;
   unsigned long lastHeartbeatMs_ = 0;
+  unsigned long lastRxPollMs_ = 0;
   RadioCommandEvent pendingCommand_;
   bool commandPending_ = false;
   bool hasCommandSequence_ = false;

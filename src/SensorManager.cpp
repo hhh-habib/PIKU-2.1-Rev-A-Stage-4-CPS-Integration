@@ -8,6 +8,7 @@ SensorManager::SensorManager()
   : lastFastSensorMs(0),
     lastDhtMs(0),
     lastMq2Ms(0),
+    lastFlameMs(0),
     startedMs(0),
     lastUltrasonicMs(0),
     dht(PinConfig::DHT22_PIN, DHT22),
@@ -15,6 +16,8 @@ SensorManager::SensorManager()
     mq2SampleCount(0),
     mq2SampleIndex(0),
     mq2SampleSum(0),
+    flameCandidateDetected(false),
+    flameCandidateSinceMs(0),
     nextDistanceFacingFront(true),
     ultrasonicState(UltrasonicState::Idle),
     activeDistanceFacingFront(true),
@@ -33,7 +36,7 @@ void SensorManager::begin() {
   digitalWrite(PinConfig::TRIG_PIN, LOW);
   pinMode(PinConfig::LEFT_IR_PIN, INPUT);
   pinMode(PinConfig::RIGHT_IR_PIN, INPUT);
-  pinMode(PinConfig::FLAME_DIGITAL, INPUT);
+  pinMode(PinConfig::FLAME_DIGITAL, INPUT_PULLUP);
   pinMode(PinConfig::MQ2_ANALOG, INPUT);
   analogReadResolution(12);
   analogSetPinAttenuation(PinConfig::MQ2_ANALOG, ADC_11db);
@@ -48,13 +51,29 @@ void SensorManager::begin() {
 }
 
 void SensorManager::update() {
+  updateControlSensors();
+  unsigned long now = millis();
+  updateEnvironment(now);
+}
+
+void SensorManager::updateControlSensors() {
   unsigned long now = millis();
   unsigned long nowUs = micros();
   advanceDistanceSample(nowUs);
   if (lastFastSensorMs == 0 || now - lastFastSensorMs >= RobotConfig::FAST_SENSOR_INTERVAL_MS) {
     updateFastSensors(now);
   }
-  updateEnvironment(now);
+  if (lastFlameMs == 0 || now - lastFlameMs >= RobotConfig::FLAME_SAMPLE_INTERVAL_MS) {
+    updateFlame(now);
+  }
+  if (ultrasonicState == UltrasonicState::Idle &&
+      (current.distanceSampleMs == 0 || now - current.distanceSampleMs > RobotConfig::ULTRASONIC_STALE_MS)) {
+    if (current.ultrasonicState != UltrasonicResultState::Stale) {
+      current.ultrasonicInvalidCount++;
+    }
+    current.distanceValid = false;
+    current.ultrasonicState = UltrasonicResultState::Stale;
+  }
   if (ultrasonicState == UltrasonicState::Idle &&
       (lastUltrasonicMs == 0 || now - lastUltrasonicMs >= RobotConfig::ULTRASONIC_INTERVAL_MS)) {
     updateUltrasonic(now, nowUs);
@@ -77,6 +96,17 @@ bool SensorManager::isDistanceSampleInProgress() const {
 
 unsigned long SensorManager::distanceSampleSequence() const {
   return distanceSampleSequenceCounter;
+}
+
+UltrasonicSample SensorManager::latestUltrasonicSample() const {
+  UltrasonicSample sample;
+  sample.distanceCm = current.distanceCm;
+  sample.valid = current.distanceValid;
+  sample.facingFront = current.distanceFacingFront;
+  sample.state = current.ultrasonicState;
+  sample.sampleMs = current.distanceSampleMs;
+  sample.sequence = current.distanceSampleSequence;
+  return sample;
 }
 
 float SensorManager::forceDistanceSample() {
@@ -119,8 +149,43 @@ void SensorManager::updateFastSensors(unsigned long now) {
   current.leftObstacleDetected = current.leftIrRaw == RobotConfig::IR_ACTIVE_LEVEL;
   current.rightObstacleDetected = current.rightIrRaw == RobotConfig::IR_ACTIVE_LEVEL;
   current.irObstacleDetected = current.leftObstacleDetected || current.rightObstacleDetected;
-  current.flameRaw = digitalRead(PinConfig::FLAME_DIGITAL);
-  current.flameDetected = current.flameRaw == RobotConfig::FLAME_ACTIVE_LEVEL;
+  current.updatedMs = now;
+}
+
+void SensorManager::updateFlame(unsigned long now) {
+  lastFlameMs = now;
+  const int level = digitalRead(PinConfig::FLAME_DIGITAL);
+  const bool rawDetected = level == RobotConfig::FLAME_DIGITAL_ACTIVE_LEVEL;
+  current.flameDigitalLevel = level;
+  current.flameRawActive = rawDetected;
+  current.flameSampleValid = level == LOW || level == HIGH;
+  current.flameSampleMs = now;
+
+  if (!current.flameSampleValid) {
+    current.flameDetected = false;
+    current.flameState = FlameState::Clear;
+    flameCandidateSinceMs = 0;
+    return;
+  }
+
+  if (rawDetected == current.flameDetected) {
+    flameCandidateDetected = rawDetected;
+    flameCandidateSinceMs = 0;
+  } else if (rawDetected != flameCandidateDetected) {
+    flameCandidateDetected = rawDetected;
+    flameCandidateSinceMs = now;
+  } else {
+    const unsigned long persistenceMs = rawDetected
+      ? RobotConfig::FLAME_DETECT_PERSIST_MS
+      : RobotConfig::FLAME_CLEAR_PERSIST_MS;
+    if (flameCandidateSinceMs != 0 && now - flameCandidateSinceMs >= persistenceMs) {
+      current.flameDetected = rawDetected;
+      flameCandidateSinceMs = 0;
+    }
+  }
+  current.flameState = current.flameDetected
+    ? FlameState::FlameDetected
+    : FlameState::Clear;
   current.updatedMs = now;
 }
 
@@ -138,6 +203,11 @@ void SensorManager::updateDht(unsigned long now) {
   current.humidityValid = isfinite(humidity);
   if (current.temperatureValid) current.temperature = temperature;
   if (current.humidityValid) current.humidity = humidity;
+  if (current.temperatureValid && current.humidityValid) {
+    current.environmentLastSuccessMs = now;
+  } else {
+    current.dhtErrorCount++;
+  }
 }
 
 void SensorManager::updateMq2(unsigned long now) {
@@ -158,6 +228,7 @@ void SensorManager::updateMq2(unsigned long now) {
     ? static_cast<int>(mq2SampleSum / static_cast<long>(mq2SampleCount))
     : sample;
   current.mq2Warmup = now - startedMs < RobotConfig::MQ2_WARMUP_MS;
+  current.mq2WarmupAgeMs = now - startedMs;
   current.mq2SampleMs = now;
 }
 
@@ -226,7 +297,10 @@ void SensorManager::finishDistanceSample(float distanceCm, bool valid, Ultrasoni
   current.distanceFacingFront = activeDistanceFacingFront;
   current.distanceValid = valid;
   current.ultrasonicState = resultState;
-  current.updatedMs = millis();
+  current.distanceSampleMs = millis();
+  current.updatedMs = current.distanceSampleMs;
+  if (!valid) current.ultrasonicInvalidCount++;
+  if (resultState == UltrasonicResultState::SensorFault) current.ultrasonicFaultCount++;
   distanceSampleSequenceCounter++;
   current.distanceSampleSequence = distanceSampleSequenceCounter;
   ultrasonicState = UltrasonicState::Idle;
@@ -246,7 +320,10 @@ void SensorManager::finishAbnormalDistanceSample() {
   current.distanceFacingFront = activeDistanceFacingFront;
   current.distanceValid = false;
   current.ultrasonicState = resultState;
-  current.updatedMs = millis();
+  current.distanceSampleMs = millis();
+  current.updatedMs = current.distanceSampleMs;
+  current.ultrasonicInvalidCount++;
+  if (resultState == UltrasonicResultState::SensorFault) current.ultrasonicFaultCount++;
   distanceSampleSequenceCounter++;
   current.distanceSampleSequence = distanceSampleSequenceCounter;
   ultrasonicState = UltrasonicState::Idle;

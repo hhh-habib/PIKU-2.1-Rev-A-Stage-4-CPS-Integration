@@ -32,6 +32,11 @@ archive/
 *.swp
 *.swo
 *~
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
 
 # OS-generated files
 Thumbs.db
