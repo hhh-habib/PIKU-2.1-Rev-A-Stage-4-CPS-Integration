@@ -5,6 +5,16 @@ It builds on the validated standalone PIKU 2.1 Rev A robot and prepares it to
 operate as a Wi-Fi-first mobile agent within the IUB-IRCPS multi-node system
 alongside CPS Node V1 and PIKU 2.0.1.
 
+## Study this repository
+
+- [Software explanation](SOFTWARE_EXPLANATION.md) — a beginner-friendly tour
+  of the main firmware subsystems and behavior.
+- [Software algorithms](SOFTWARE_ALGORITHMS.md) — step-by-step plain-language
+  logic for startup, MANUAL, AUTO, safety, networking, and coordinator
+  registration.
+- [Architecture diagrams](ARCHITECTURE_DIAGRAM.md) — Mermaid maps of the code,
+  runtime data flow, related repositories, full CPS platform, and roadmap.
+
 ## What this repository is
 
 Stage 4 combines the physically validated Rev A robot behavior with the
@@ -19,9 +29,11 @@ communication contracts needed for cyber-physical-system integration:
 - arbitrary router or phone-hotspot STA operation
 - bounded, low-duty nRF24 as a secondary experimental M2M path
 
-This update records the research lead's physical PASS for PIKU 2.1 with the
-final hardened CPS Node V1 coordinator on a shared phone hotspot. Complete
-three-node operation with PIKU 2.0.1 remains a later integration task.
+This repository records the research lead's physical PASS for PIKU 2.1 with the
+final hardened CPS Node V1 coordinator on a shared phone hotspot. The related
+PIKU V2.0.1 Stage 3 repository records the subsequent reported full three-node
+functional validation. These are qualitative prototype results, not
+instrumented latency or reliability measurements.
 
 ## Operating modes
 
@@ -35,17 +47,39 @@ three-node operation with PIKU 2.0.1 remains a later integration task.
 CPS integration is additive. Node V1 is not required for PIKU 2.1 to boot or
 operate.
 
-## Research context and roadmap
+## How this repo fits into the CPS platform
 
-The development path is:
+This repository is the **Stage 4 connected firmware for PIKU 2.1 Rev A**. The
+[separate PIKU 2.1 Rev A Advanced Firmware repository](https://github.com/hhh-habib/PIKU-2.1-Rev-A-Advanced-Firmware)
+preserves the standalone robot foundation. The
+[CPS Node V1 Stage 4 repository](https://github.com/hhh-habib/CPS-Node-V1-Stage-4-Coordinator-Integration)
+contains the fixed coordinator and `/cps` dashboard, while the
+[PIKU V2.0.1 Stage 3 repository](https://github.com/hhh-habib/PIKU-V2.0.1-Stage-3-CPS-Integration)
+contains the additional mobile CPS robot.
 
-    PIKU 2.1 Rev A standalone
-        ↓
-    PIKU 2.1 Rev A Stage 4 CPS Integration
-        ↓
-    CPS Node V1 + PIKU 2.0.1 + PIKU 2.1
-        ↓
-    multi-node IUB-IRCPS research platform
+Each mobile robot remains directly usable. Shared Wi-Fi and Node V1 add peer
+registration, common visibility, and centralized operator access without
+moving local motor safety or autonomous navigation into the coordinator.
+
+## Simplified research roadmap
+
+```mermaid
+flowchart LR
+    A[PIKU V1] --> B[PIKU V2.0] --> C[PIKU V2.0.1]
+    C --> D[PIKU 2.1 Rev A<br/>standalone]
+    D --> E[PIKU 2.1 Rev A<br/>Stage 4 - this repo]
+    C --> F[Multi-node CPS platform]
+    E --> F
+    G[CPS Node V1 Stage 4] --> F
+    F -.-> H[Later research stages<br/>planned]
+```
+
+PIKU V1 and V2.0 are historical implemented stages. PIKU V2.0.1 and PIKU 2.1
+are implemented mobile robots; this repository and CPS Node V1 provide their
+connected integration path. The full three-node platform has a reported
+functional prototype validation. Later localization, mapping, edge
+intelligence, ROS 2, and advanced coordination remain planned research, not
+features claimed here.
 
 The standalone Rev A repository remains the frozen robot-behavior comparison
 authority. This repository is its CPS-enabled evolution, not a replacement for
@@ -68,9 +102,10 @@ Recovery — SoftAP:
 
 Secondary — nRF24:
 
-- experimental M2M and fallback-capable transport
+- preserved experimental M2M secondary transport
 - bounded polling and low-duty heartbeat scheduling
 - not the primary normal control method
+- no automatic Wi-Fi-to-nRF switching is claimed
 
 Safety and STOP remain above every communication task. HTTP is serviced before
 lower-priority radio, display, and background work.
@@ -128,7 +163,10 @@ were retested successfully. The software mapping must not be reversed.
 - RadioManager implements the compatible secondary nRF24 packet path.
 - DashboardPublisher and DisplayManager synchronize browser, serial, and OLED state.
 
-See [SOFTWARE_EXPLANATION.md](SOFTWARE_EXPLANATION.md) for a beginner-friendly walkthrough.
+See the [software explanation](SOFTWARE_EXPLANATION.md),
+[algorithm guide](SOFTWARE_ALGORITHMS.md), and
+[architecture diagrams](ARCHITECTURE_DIAGRAM.md) for progressively deeper
+study.
 
 ## MANUAL operation
 
@@ -156,8 +194,9 @@ CPS is the robot's communication/integration role, not a third drive mode.
 The local drive modes remain MANUAL and AUTO. Stage 4 exposes stable HTTP and
 telemetry contracts so CPS Node V1 can coordinate this mobile agent with PIKU
 2.0.1. The compatibility patch adds dynamic peer registration and bounded
-coordinator-origin CORS. Complete three-node operation remains pending physical
-integration validation.
+coordinator-origin CORS. This repository records PIKU 2.1/Node V1 validation;
+the later reported complete three-node validation is recorded in the related
+PIKU V2.0.1 Stage 3 repository.
 
 The related [CPS Node V1 Stage 4 Coordinator Integration](https://github.com/hhh-habib/CPS-Node-V1-Stage-4-Coordinator-Integration)
 repository contains the fixed sensing node, coordinator, and `/cps` host. This
@@ -242,7 +281,9 @@ telemetry, MANUAL/AUTO control, STOP, direct STA control, continued SoftAP
 control, and standalone independence. See the
 [Node V1 compatibility physical-validation record](docs/NODE_V1_COMPATIBILITY_PHYSICAL_VALIDATION.md)
 and [the earlier Stage 4 physical-validation record](docs/STAGE4_FINAL_PHYSICAL_VALIDATION.md).
-PIKU 2.0.1 and complete three-node integration remain pending.
+The related PIKU V2.0.1 Stage 3 record subsequently reports full three-node
+functional validation. That later record remains qualitative and does not add
+numerical latency, RF, accuracy, or reliability evidence.
 
 ## Limitations
 
@@ -272,6 +313,8 @@ platformio.ini. Building does not upload or erase the device.
 - docs/ — Stage 4 engineering and physical-validation records
 - platformio.ini — reproducible PlatformIO environment
 - SOFTWARE_EXPLANATION.md — accessible technical walkthrough
+- SOFTWARE_ALGORITHMS.md — plain-language implemented algorithm guide
+- ARCHITECTURE_DIAGRAM.md — internal, runtime, platform, repository, and roadmap diagrams
 
 This private archival repository intentionally includes include/Secrets.h so an
 authorized clone is runnable. Keep the repository private and review/rotate
