@@ -325,7 +325,7 @@ credentials before any future visibility change.
 Md Habibur Rahman Habib
 
 Research Assistant
-First Author and Chief Robotics Engineer
+First Author and Lead Developer
 
 PIKU is being developed as an Intelligent Robotics and Cyber-Physical Systems
 research platform.
